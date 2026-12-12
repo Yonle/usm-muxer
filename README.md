@@ -7,7 +7,7 @@ It accepts:
 - an MP4 whose first video stream is MPEG-1 Video (`mpeg1video`);
 - a standard, unencrypted ADX type-3 audio file (18-byte blocks, 4 bits/sample, mono or stereo).
 
-It does not decode or re-encode either stream. FFmpeg/FFprobe are used only to inspect the MP4 and stream-copy its MPEG-1 video into an elementary stream. ADX parsing, CRI `@UTF` serialization, USM chunk creation, metadata, seek records, and interleaving are implemented in Go using the standard library.
+It does not decode or re-encode either stream. FFmpeg/FFprobe are used only to inspect the MP4 and stream-copy its MPEG-1 video into a temporary elementary-stream file. ADX parsing, CRI `@UTF` serialization, USM chunk creation, metadata, seek records, and interleaving are implemented in Go using the standard library.
 
 ## Build
 
@@ -35,6 +35,8 @@ Override executable paths with `-ffmpeg` and `-ffprobe`.
 - Audio/video chunks interleaved on a 3 kHz clock.
 - `0x800`-byte CRID header sector and `0x20`-byte media-chunk alignment.
 - Temporary-file output followed by rename, so a failed mux does not leave a partially written destination.
+- File-backed media handling: MPEG-1 is spooled to a temporary `.m1v` file, ADX frames are read from the original `.adx`, and media chunks are copied to the output with bounded-size buffers.
+- Two-pass layout: the first pass scans picture boundaries and calculates packet sizes/seek offsets; the second pass writes chunks directly to the output file.
 
 ## Limitations
 
@@ -44,7 +46,8 @@ Override executable paths with `-ffmpeg` and `-ffprobe`.
 - Video is treated as constant-frame-rate. The current VFR check compares FFprobe's average and nominal frame rates; unusual but valid stream time bases may need special handling.
 - Elementary-stream pictures are assigned timestamps from picture order. MPEG-1 streams with complex B-picture/reordering behavior need validation against target playback software.
 - Directory buffer and bitrate values are estimates. The current CRID metadata uses signed 32-bit size fields, so output is limited to less than 2 GiB.
-- Inputs and generated chunks are held in memory. This is a first implementation, not a streaming muxer for very large sources.
+- The muxer retains packet descriptors (picture offsets, sizes, keyframe flags, and ADX packet ranges) plus small metadata tables in memory. It does **not** retain the compressed video/audio payloads or complete generated media chunks. Memory therefore scales with packet count and metadata, not total media byte size; the MPEG-1 spool and final USM consume disk space instead.
+- MPEG-1 extraction currently requires temporary disk space approximately equal to the extracted video elementary stream, in addition to the final USM output.
 
 ## Validation
 

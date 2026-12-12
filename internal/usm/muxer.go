@@ -3,19 +3,56 @@ package usm
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 )
 
-type scheduledChunk struct {
-	frameTime uint32
-	priority  int
-	frame     int
-	keyframe  bool
-	video     bool
-	data      []byte
+type mediaPacket struct {
+	Video     bool
+	Index     int
+	FrameTime uint32
+	Offset    int64
+	Size      int64
+	Keyframe  bool
+}
+
+// walkInterleaved merges the two already ordered packet timelines. It stores
+// no media payloads and preserves the previous tie-breaker: video is written
+// before audio when both packets have the same timestamp.
+func walkInterleaved(videoFrames []videoFrame, rate Rational, audioPackets []audioPacket, visit func(mediaPacket) error) error {
+	vi, ai := 0, 0
+	for vi < len(videoFrames) || ai < len(audioPackets) {
+		writeVideo := ai >= len(audioPackets)
+		if vi < len(videoFrames) && ai < len(audioPackets) {
+			writeVideo = rate.frameTime(vi) <= audioPackets[ai].FrameTime
+		}
+
+		if writeVideo {
+			frame := videoFrames[vi]
+			packet := mediaPacket{
+				Video: true, Index: vi,
+				FrameTime: rate.frameTime(vi),
+				Offset:    frame.Offset, Size: frame.Size, Keyframe: frame.Key,
+			}
+			if err := visit(packet); err != nil {
+				return err
+			}
+			vi++
+			continue
+		}
+
+		packet := audioPackets[ai]
+		if err := visit(mediaPacket{
+			Video: false, Index: ai,
+			FrameTime: packet.FrameTime, Offset: packet.Offset, Size: packet.Size,
+		}); err != nil {
+			return err
+		}
+		ai++
+	}
+	return nil
 }
 
 func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error) {
@@ -24,15 +61,18 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	if err != nil {
 		return Stats{}, err
 	}
+	defer video.Close()
+
 	audio, err := readADX(audioPath)
 	if err != nil {
 		return Stats{}, err
 	}
+	defer audio.Close()
+
 	audioPackets, err := audio.packets()
 	if err != nil {
 		return Stats{}, err
 	}
-
 	videoInfo, err := os.Stat(videoPath)
 	if err != nil {
 		return Stats{}, fmt.Errorf("stat video input: %w", err)
@@ -43,48 +83,39 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	}
 
 	videoRateField := video.Rate.frameRateField()
-	streamChunks := make([]scheduledChunk, 0, len(video.Frames)+len(audioPackets))
-	videoBytes := 0
-	maxVideoPayload := 0
-	maxVideoChunk := 0
+	videoBytes := int64(0)
+	maxVideoPayload := int64(0)
+	maxVideoChunk := int64(0)
 	keyframeCount := 0
-	for i, frame := range video.Frames {
-		chunk, err := makeStreamChunk("@SFV", 0, 0, video.Rate.frameTime(i), videoRateField, frame)
+	for _, frame := range video.Frames {
+		videoBytes += frame.Size
+		if frame.Size > maxVideoPayload {
+			maxVideoPayload = frame.Size
+		}
+		chunkSize, err := streamChunkSize(frame.Size)
 		if err != nil {
-			return Stats{}, fmt.Errorf("write video frame %d: %w", i, err)
+			return Stats{}, fmt.Errorf("video picture chunk: %w", err)
 		}
-		isKeyframe := i < len(video.Keys) && video.Keys[i]
-		if isKeyframe {
+		if chunkSize > maxVideoChunk {
+			maxVideoChunk = chunkSize
+		}
+		if frame.Key {
 			keyframeCount++
-		}
-		streamChunks = append(streamChunks, scheduledChunk{
-			frameTime: video.Rate.frameTime(i), priority: 0,
-			frame: i, keyframe: isKeyframe, video: true, data: chunk,
-		})
-		videoBytes += len(frame)
-		if len(frame) > maxVideoPayload {
-			maxVideoPayload = len(frame)
-		}
-		if len(chunk) > maxVideoChunk {
-			maxVideoChunk = len(chunk)
 		}
 	}
 
-	maxAudioPayload := 0
-	maxAudioChunk := 0
-	for i, packet := range audioPackets {
-		chunk, err := makeStreamChunk("@SFA", 0, 0, packet.FrameTime, usmClock, packet.Payload)
+	maxAudioPayload := int64(0)
+	maxAudioChunk := int64(0)
+	for _, packet := range audioPackets {
+		if packet.Size > maxAudioPayload {
+			maxAudioPayload = packet.Size
+		}
+		chunkSize, err := streamChunkSize(packet.Size)
 		if err != nil {
-			return Stats{}, fmt.Errorf("write ADX packet %d: %w", i, err)
+			return Stats{}, fmt.Errorf("ADX packet chunk: %w", err)
 		}
-		streamChunks = append(streamChunks, scheduledChunk{
-			frameTime: packet.FrameTime, priority: 1, frame: i, video: false, data: chunk,
-		})
-		if len(packet.Payload) > maxAudioPayload {
-			maxAudioPayload = len(packet.Payload)
-		}
-		if len(chunk) > maxAudioChunk {
-			maxAudioChunk = len(chunk)
+		if chunkSize > maxAudioChunk {
+			maxAudioChunk = chunkSize
 		}
 	}
 
@@ -94,16 +125,9 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	if err != nil {
 		return Stats{}, fmt.Errorf("write ADX extradata chunk: %w", err)
 	}
-	if len(adxHeaderChunk) > maxAudioChunk {
-		maxAudioChunk = len(adxHeaderChunk)
+	if int64(len(adxHeaderChunk)) > maxAudioChunk {
+		maxAudioChunk = int64(len(adxHeaderChunk))
 	}
-
-	sort.SliceStable(streamChunks, func(i, j int) bool {
-		if streamChunks[i].frameTime != streamChunks[j].frameTime {
-			return streamChunks[i].frameTime < streamChunks[j].frameTime
-		}
-		return streamChunks[i].priority < streamChunks[j].priority
-	})
 
 	videoDuration := float64(len(video.Frames)) / rationalToFloat(video.Rate)
 	audioDuration := float64(audio.TotalSamples) / float64(audio.SampleRate)
@@ -111,7 +135,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		return Stats{}, fmt.Errorf("invalid input duration: video=%0.6f audio=%0.6f", videoDuration, audioDuration)
 	}
 	videoBitrate := int32(math.Round(float64(videoBytes*8) / videoDuration))
-	audioBitrate := int32(math.Round(float64(len(audio.Frames)*8) / audioDuration))
+	audioBitrate := int32(math.Round(float64(audio.DataSize*8) / audioDuration))
 	combinedBitrate := videoBitrate + audioBitrate
 
 	maxChunk := maxVideoChunk
@@ -195,21 +219,13 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	preludeChunks := [][]byte{videoHeaderChunk, audioHeaderChunk, videoHeaderEnd, audioHeaderEnd}
 	preludeSize := totalChunkSize(preludeChunks)
 
-	// VIDEO_SEEKINFO records point to absolute file offsets of MPEG-1 I-pictures.
-	// Its UTF payload size is independent of the actual offset values, so build
-	// a zero-offset template to determine the metadata section's fixed size.
+	// Build a seek-metadata sizing template. Distinct placeholder offsets force
+	// ofs_byte to remain a per-row column when the real offsets are substituted.
 	var seekTemplate []utfPage
 	if keyframeCount > 0 {
 		seekTemplate = make([]utfPage, 0, keyframeCount)
-		for i := range video.Frames {
-			if i < len(video.Keys) && video.Keys[i] {
-				// packUTF stores a field in the shared area when every row has
-				// the same value, and in the per-row area otherwise. Give the
-				// placeholder offsets distinct values so ofs_byte is encoded as
-				// per-row data in this sizing pass, just as it will be after the
-				// real absolute offsets are patched in below. Using zero for all
-				// placeholders can change the @UTF layout (and chunk size) when
-				// the real offsets are different.
+		for i, frame := range video.Frames {
+			if frame.Key {
 				placeholderOffset := int64(len(seekTemplate) + 1)
 				seekTemplate = append(seekTemplate, page("VIDEO_SEEKINFO",
 					i64("ofs_byte", placeholderOffset), u32("ofs_frmid", uint32(i)), u16("num_skip", 0), u16("resv", 0),
@@ -235,20 +251,28 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 			return Stats{}, err
 		}
 	}
-	metadataSize := len(seekMetadataTemplate) + len(metadataEnd)
-	mediaStart := int64(sectorSize + preludeSize + metadataSize)
+	metadataSize := int64(len(seekMetadataTemplate) + len(metadataEnd))
+	mediaStart := int64(sectorSize+preludeSize) + metadataSize
 	mediaCursor := mediaStart + int64(len(adxHeaderChunk))
 	seekPages := make([]utfPage, 0, keyframeCount)
-	for _, chunk := range streamChunks {
-		if chunk.video && chunk.keyframe {
+	err = walkInterleaved(video.Frames, video.Rate, audioPackets, func(packet mediaPacket) error {
+		if packet.Video && packet.Keyframe {
 			seekPages = append(seekPages, page("VIDEO_SEEKINFO",
 				i64("ofs_byte", mediaCursor),
-				u32("ofs_frmid", uint32(chunk.frame)),
+				u32("ofs_frmid", uint32(packet.Index)),
 				u16("num_skip", 0),
 				u16("resv", 0),
 			))
 		}
-		mediaCursor += int64(len(chunk.data))
+		chunkSize, err := streamChunkSize(packet.Size)
+		if err != nil {
+			return err
+		}
+		mediaCursor += chunkSize
+		return nil
+	})
+	if err != nil {
+		return Stats{}, fmt.Errorf("calculate media layout: %w", err)
 	}
 
 	var metadataChunks [][]byte
@@ -262,15 +286,12 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 			return Stats{}, err
 		}
 		metadataChunks = append(metadataChunks, seekChunk, metadataEnd)
-		if len(seekChunk)+len(metadataEnd) != metadataSize {
+		if int64(len(seekChunk)+len(metadataEnd)) != metadataSize {
 			return Stats{}, fmt.Errorf("internal error: seek metadata size changed during offset patching")
 		}
 	}
 
-	fileSize := int64(sectorSize + preludeSize + metadataSize + len(adxHeaderChunk) + len(videoContentsEnd) + len(audioContentsEnd))
-	for _, chunk := range streamChunks {
-		fileSize += int64(len(chunk.data))
-	}
+	fileSize := mediaCursor + int64(len(videoContentsEnd)+len(audioContentsEnd))
 	if fileSize > math.MaxInt32 {
 		return Stats{}, fmt.Errorf("output exceeds the current 2 GiB CRID metadata limit: %d bytes", fileSize)
 	}
@@ -327,7 +348,8 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		return Stats{}, fmt.Errorf("internal error: CRID sector is %d bytes, expected %d", len(cridChunk), sectorSize)
 	}
 
-	// Assemble in a temporary file so a failed mux never leaves a truncated output.
+	// Assemble into a temporary file in the destination directory. Media data
+	// is copied directly from the input spools in bounded-size buffers.
 	outputDir := filepath.Dir(outputPath)
 	if outputDir == "" {
 		outputDir = "."
@@ -339,46 +361,66 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	write := func(label string, b []byte) error {
-		if _, err := tmp.Write(b); err != nil {
+		if err := writeFull(tmp, b); err != nil {
 			return fmt.Errorf("write %s: %w", label, err)
 		}
 		return nil
 	}
 	if err := write("CRID chunk", cridChunk); err != nil {
+		_ = tmp.Close()
 		return Stats{}, err
 	}
 	for i, chunk := range preludeChunks {
 		if err := write(fmt.Sprintf("header chunk %d", i), chunk); err != nil {
+			_ = tmp.Close()
 			return Stats{}, err
 		}
 	}
 	for i, chunk := range metadataChunks {
 		if err := write(fmt.Sprintf("metadata chunk %d", i), chunk); err != nil {
+			_ = tmp.Close()
 			return Stats{}, err
 		}
 	}
 	if err := write("ADX extradata", adxHeaderChunk); err != nil {
+		_ = tmp.Close()
 		return Stats{}, err
 	}
-	for i, chunk := range streamChunks {
-		if err := write(fmt.Sprintf("media chunk %d", i), chunk.data); err != nil {
-			return Stats{}, err
+	writeErr := walkInterleaved(video.Frames, video.Rate, audioPackets, func(packet mediaPacket) error {
+		if packet.Video {
+			if err := writeFileChunk(tmp, "@SFV", 0, 0, packet.FrameTime, videoRateField, video.File, packet.Offset, packet.Size); err != nil {
+				return fmt.Errorf("write video picture %d: %w", packet.Index, err)
+			}
+			return nil
 		}
+		if err := writeFileChunk(tmp, "@SFA", 0, 0, packet.FrameTime, usmClock, audio.File, packet.Offset, packet.Size); err != nil {
+			return fmt.Errorf("write ADX packet %d: %w", packet.Index, err)
+		}
+		return nil
+	})
+	if writeErr != nil {
+		_ = tmp.Close()
+		return Stats{}, writeErr
 	}
 	if err := write("video contents end", videoContentsEnd); err != nil {
+		_ = tmp.Close()
 		return Stats{}, err
 	}
 	if err := write("audio contents end", audioContentsEnd); err != nil {
+		_ = tmp.Close()
 		return Stats{}, err
 	}
 	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return Stats{}, fmt.Errorf("sync output: %w", err)
 	}
-	actualSize, err := tmp.Seek(0, os.SEEK_CUR)
+	actualSize, err := tmp.Seek(0, io.SeekCurrent)
 	if err != nil {
+		_ = tmp.Close()
 		return Stats{}, err
 	}
 	if actualSize != fileSize {
+		_ = tmp.Close()
 		return Stats{}, fmt.Errorf("internal size mismatch: CRID declares %d bytes, wrote %d", fileSize, actualSize)
 	}
 	if err := tmp.Close(); err != nil {
@@ -393,7 +435,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		Width:    video.Width, Height: video.Height,
 		FrameRate: video.Rate.String(), VideoFrames: len(video.Frames), VideoBytes: videoBytes,
 		SampleRate: audio.SampleRate, Channels: audio.Channels,
-		AudioSamples: audio.TotalSamples, AudioBytes: len(audio.Frames),
+		AudioSamples: audio.TotalSamples, AudioBytes: audio.DataSize,
 	}, nil
 }
 

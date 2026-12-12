@@ -29,11 +29,11 @@ type Stats struct {
 	Height       int
 	FrameRate    string
 	VideoFrames  int
-	VideoBytes   int
+	VideoBytes   int64
 	SampleRate   int
 	Channels     int
 	AudioSamples int
-	AudioBytes   int
+	AudioBytes   int64
 }
 
 type Rational struct {

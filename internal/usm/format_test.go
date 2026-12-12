@@ -41,6 +41,31 @@ func TestMakeChunkLayout(t *testing.T) {
 	}
 }
 
+func TestWriteFileChunkMatchesInMemoryChunk(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a, 0xa5, 0x11, 0x22}, 128*1024)
+	path := filepath.Join(t.TempDir(), "payload.bin")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	var got bytes.Buffer
+	if err := writeFileChunk(&got, "@SFV", 0, 0, 123, 6000, src, 0, int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	want, err := makeStreamChunk("@SFV", 0, 0, 123, 6000, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("file-backed chunk differs from in-memory chunk: got %d bytes, want %d", got.Len(), len(want))
+	}
+}
+
 func TestPackUTFSinglePage(t *testing.T) {
 	got, err := packUTF([]utfPage{page("VIDEO_HDRINFO", i8("mpeg_codec", 1), i32("width", 320), str("name", "clip.m1v"))})
 	if err != nil {
@@ -90,22 +115,41 @@ func TestPackUTFRecurringFields(t *testing.T) {
 	}
 }
 
-func TestSplitMPEG1Pictures(t *testing.T) {
+func TestScanMPEG1Pictures(t *testing.T) {
 	data := []byte{
 		0xaa, 0xbb, // sequence/GOP bytes before the first picture
 		0, 0, 1, 0, 0, 0x08, 0x11, // I picture
 		0, 0, 1, 0, 0, 0x10, 0x22, // P picture
 		0, 0, 1, 0, 0, 0x18, 0x33, // B picture
 	}
-	frames, keys := splitMPEG1Pictures(data)
-	if len(frames) != 3 || len(keys) != 3 {
-		t.Fatalf("got %d frames and %d flags, want 3", len(frames), len(keys))
+	frames, err := scanMPEG1Pictures(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !keys[0] || keys[1] || keys[2] {
-		t.Fatalf("keyframe flags = %v, want [true false false]", keys)
+	if len(frames) != 3 {
+		t.Fatalf("got %d frames, want 3", len(frames))
 	}
-	if !bytes.Equal(bytes.Join(frames, nil), data) {
-		t.Fatal("split/join did not preserve the elementary stream")
+	if !frames[0].Key || frames[1].Key || frames[2].Key {
+		t.Fatalf("keyframe flags = [%v %v %v], want [true false false]", frames[0].Key, frames[1].Key, frames[2].Key)
+	}
+	var rebuilt []byte
+	for _, frame := range frames {
+		rebuilt = append(rebuilt, data[frame.Offset:frame.Offset+frame.Size]...)
+	}
+	if !bytes.Equal(rebuilt, data) {
+		t.Fatalf("frame references did not cover the original elementary stream: frames=%+v rebuilt=%x want=%x", frames, rebuilt, data)
+	}
+}
+
+func TestScanMPEG1PictureStartCodeAcrossBufferBoundary(t *testing.T) {
+	prefix := bytes.Repeat([]byte{0x55}, 256*1024-2)
+	data := append(prefix, []byte{0, 0, 1, 0, 0, 0x08, 0x11, 0, 0, 1, 0, 0, 0x10, 0x22}...)
+	frames, err := scanMPEG1Pictures(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 || !frames[0].Key || frames[1].Key {
+		t.Fatalf("unexpected frame scan result: %+v", frames)
 	}
 }
 
@@ -133,6 +177,7 @@ func TestReadADXAndPacketize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer adx.Close()
 	if adx.SampleRate != 48000 || adx.Channels != 1 || adx.TotalSamples != 64 {
 		t.Fatalf("unexpected parsed ADX metadata: %+v", adx)
 	}
@@ -140,8 +185,15 @@ func TestReadADXAndPacketize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(packets) != 1 || !bytes.Equal(packets[0].Payload, payload) {
-		t.Fatalf("ADX packetization did not preserve %d bytes", len(payload))
+	if len(packets) != 1 || packets[0].Offset != int64(len(header)) || packets[0].Size != int64(len(payload)) {
+		t.Fatalf("unexpected ADX packet descriptor: %+v", packets)
+	}
+	got := make([]byte, packets[0].Size)
+	if _, err := adx.File.ReadAt(got, packets[0].Offset); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("ADX packet read did not preserve %d bytes", len(payload))
 	}
 }
 

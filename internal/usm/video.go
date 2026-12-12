@@ -1,20 +1,52 @@
 package usm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 )
 
+type videoFrame struct {
+	Offset int64
+	Size   int64
+	Key    bool
+}
+
 type videoInput struct {
-	Width  int
-	Height int
-	Rate   Rational
-	Frames [][]byte
-	Keys   []bool
+	File     *os.File
+	TempPath string
+	Width    int
+	Height   int
+	Rate     Rational
+	Frames   []videoFrame
+	Size     int64
+}
+
+func (v *videoInput) Close() error {
+	if v == nil {
+		return nil
+	}
+	var closeErr error
+	if v.File != nil {
+		closeErr = v.File.Close()
+		v.File = nil
+	}
+	var removeErr error
+	if v.TempPath != "" {
+		removeErr = os.Remove(v.TempPath)
+		v.TempPath = ""
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+	}
+	return errors.Join(closeErr, removeErr)
 }
 
 type probeResult struct {
@@ -72,67 +104,143 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		}
 	}
 
-	// Stream-copy the already encoded MPEG-1 video into an elementary stream.
-	// No video decoding or re-encoding occurs here.
+	// Spool the copied elementary stream to disk. This avoids buffering the
+	// complete video in cmd.Output() and lets the muxer seek to one picture at
+	// a time during its output pass.
+	spool, err := os.CreateTemp("", "usmmux-video-*.m1v")
+	if err != nil {
+		return nil, fmt.Errorf("create MPEG-1 spool file: %w", err)
+	}
+	spoolPath := spool.Name()
+	cleanup := func() {
+		_ = spool.Close()
+		_ = os.Remove(spoolPath)
+	}
+
 	cmd := exec.CommandContext(ctx, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-i", mp4Path,
 		"-map", "0:v:0", "-c:v", "copy", "-an", "-sn", "-dn",
 		"-f", "mpeg1video", "pipe:1",
 	)
-	data, err := cmd.Output()
-	if err != nil {
-		return nil, commandError("ffmpeg extraction", err)
+	var stderr bytes.Buffer
+	cmd.Stdout = spool
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		cleanup()
+		if len(stderr.Bytes()) > 0 {
+			return nil, fmt.Errorf("ffmpeg extraction failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil, fmt.Errorf("ffmpeg extraction failed: %w", err)
 	}
-	if len(data) == 0 {
+	if err := spool.Sync(); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("sync MPEG-1 spool: %w", err)
+	}
+	info, err := spool.Stat()
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("stat MPEG-1 spool: %w", err)
+	}
+	if info.Size() == 0 {
+		cleanup()
 		return nil, fmt.Errorf("FFmpeg extracted an empty MPEG-1 elementary stream")
 	}
-	frames, keys := splitMPEG1Pictures(data)
-	if len(frames) == 0 {
-		return nil, fmt.Errorf("could not find MPEG-1 picture start codes in extracted stream")
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("rewind MPEG-1 spool: %w", err)
 	}
+	frames, err := scanMPEG1Pictures(spool, info.Size())
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
 	return &videoInput{
+		File: spool, TempPath: spoolPath,
 		Width: stream.Width, Height: stream.Height, Rate: rate,
-		Frames: frames, Keys: keys,
+		Frames: frames, Size: info.Size(),
 	}, nil
 }
 
-func splitMPEG1Pictures(data []byte) ([][]byte, []bool) {
-	var starts []int
-	for i := 0; i+4 <= len(data); {
-		j := bytes.Index(data[i:], []byte{0x00, 0x00, 0x01, 0x00})
-		if j < 0 {
-			break
-		}
-		pos := i + j
-		starts = append(starts, pos)
-		i = pos + 4
+// scanMPEG1Pictures scans an elementary stream with a fixed-size buffer and
+// retains only picture offsets, lengths and I-picture flags. The first chunk
+// starts at byte zero so sequence/GOP headers preceding picture zero remain
+// attached to the first packet, matching the original splitter's behavior.
+func scanMPEG1Pictures(r io.Reader, size int64) ([]videoFrame, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("empty MPEG-1 elementary stream")
 	}
-	if len(starts) == 0 {
-		return nil, nil
+	reader := bufio.NewReaderSize(r, 256*1024)
+	buf := make([]byte, 256*1024)
+	frames := make([]videoFrame, 0, 1024)
+	var pos int64
+	var window uint32
+	var currentStart int64
+	var havePicture bool
+	var currentKey bool
+	var keyByteAt int64 = -1
+	var haveCurrentKey bool
+
+	for {
+		n, readErr := reader.Read(buf)
+		for i := 0; i < n; i++ {
+			b := buf[i]
+			if havePicture && pos == keyByteAt {
+				currentKey = (b>>3)&0x07 == 1
+				haveCurrentKey = true
+			}
+
+			window = (window << 8) | uint32(b)
+			if pos >= 3 && window == 0x00000100 {
+				picturePos := pos - 3
+				if havePicture {
+					if !haveCurrentKey {
+						return nil, fmt.Errorf("truncated MPEG-1 picture header at offset %d", currentStart)
+					}
+					if picturePos <= currentStart {
+						return nil, fmt.Errorf("invalid MPEG-1 picture boundaries at offset %d", picturePos)
+					}
+					frames = append(frames, videoFrame{
+						Offset: currentStart,
+						Size:   picturePos - currentStart,
+						Key:    currentKey,
+					})
+					currentStart = picturePos
+				} else {
+					havePicture = true
+					currentStart = 0
+				}
+				currentKey = false
+				haveCurrentKey = false
+				keyByteAt = picturePos + 5
+			}
+			pos++
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("scan MPEG-1 elementary stream: %w", readErr)
+		}
+		if n == 0 {
+			return nil, io.ErrNoProgress
+		}
 	}
-	frames := make([][]byte, 0, len(starts))
-	keys := make([]bool, 0, len(starts))
-	for i, pos := range starts {
-		start := 0
-		if i > 0 {
-			start = pos
-		}
-		end := len(data)
-		if i+1 < len(starts) {
-			end = starts[i+1]
-		}
-		if end <= start {
-			continue
-		}
-		frames = append(frames, data[start:end])
-		// picture_coding_type is the three bits immediately after temporal_reference.
-		key := false
-		if pos+6 <= len(data) {
-			key = (data[pos+5]>>3)&0x07 == 1
-		}
-		keys = append(keys, key)
+
+	if pos != size {
+		return nil, fmt.Errorf("MPEG-1 spool size changed while scanning: expected %d bytes, read %d", size, pos)
 	}
-	return frames, keys
+	if !havePicture {
+		return nil, fmt.Errorf("could not find MPEG-1 picture start codes in extracted stream")
+	}
+	if !haveCurrentKey {
+		return nil, fmt.Errorf("truncated final MPEG-1 picture header at offset %d", currentStart)
+	}
+	if size <= currentStart {
+		return nil, fmt.Errorf("empty final MPEG-1 picture at offset %d", currentStart)
+	}
+	frames = append(frames, videoFrame{Offset: currentStart, Size: size - currentStart, Key: currentKey})
+	return frames, nil
 }
 
 func commandError(label string, err error) error {

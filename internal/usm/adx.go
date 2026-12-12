@@ -6,9 +6,14 @@ import (
 	"os"
 )
 
+// ADX describes an ADX input without loading its compressed audio payload.
+// File remains open until Close; Header is retained because it is small and is
+// copied into the USM stream as codec extradata.
 type ADX struct {
+	File          *os.File
 	Header        []byte
-	Frames        []byte
+	DataOffset    int64
+	DataSize      int64
 	SampleRate    int
 	Channels      int
 	TotalSamples  int
@@ -17,59 +22,82 @@ type ADX struct {
 }
 
 func readADX(path string) (*ADX, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("read ADX: %w", err)
+		return nil, fmt.Errorf("open ADX: %w", err)
 	}
-	if len(data) < 20 {
-		return nil, fmt.Errorf("ADX is too short: %d bytes", len(data))
+	fail := func(err error) (*ADX, error) {
+		_ = f.Close()
+		return nil, err
 	}
-	if binary.BigEndian.Uint16(data[0:2]) != 0x8000 {
-		return nil, fmt.Errorf("invalid ADX signature: %02x%02x", data[0], data[1])
+
+	info, err := f.Stat()
+	if err != nil {
+		return fail(fmt.Errorf("stat ADX: %w", err))
 	}
-	headerSize := int(binary.BigEndian.Uint16(data[2:4])) + 4
-	if headerSize < 20 || headerSize > len(data) {
-		return nil, fmt.Errorf("invalid ADX header size %d (file size %d)", headerSize, len(data))
+	if info.Size() < 20 {
+		return fail(fmt.Errorf("ADX is too short: %d bytes", info.Size()))
 	}
-	encodingType := int(data[4])
-	blockSize := int(data[5])
-	bitsPerSample := int(data[6])
-	channels := int(data[7])
-	sampleRate := int(binary.BigEndian.Uint32(data[8:12]))
-	totalSamples := int(binary.BigEndian.Uint32(data[12:16]))
-	version := data[18]
-	flags := data[19]
+
+	var base [20]byte
+	if _, err := f.ReadAt(base[:], 0); err != nil {
+		return fail(fmt.Errorf("read ADX header: %w", err))
+	}
+	if binary.BigEndian.Uint16(base[0:2]) != 0x8000 {
+		return fail(fmt.Errorf("invalid ADX signature: %02x%02x", base[0], base[1]))
+	}
+	headerSize := int64(binary.BigEndian.Uint16(base[2:4])) + 4
+	if headerSize < 20 || headerSize > info.Size() {
+		return fail(fmt.Errorf("invalid ADX header size %d (file size %d)", headerSize, info.Size()))
+	}
+
+	encodingType := int(base[4])
+	blockSize := int(base[5])
+	bitsPerSample := int(base[6])
+	channels := int(base[7])
+	sampleRate := int(binary.BigEndian.Uint32(base[8:12]))
+	totalSamples := int(binary.BigEndian.Uint32(base[12:16]))
+	version := base[18]
+	flags := base[19]
 
 	if encodingType != adxTypeStandard {
-		return nil, fmt.Errorf("unsupported ADX encoding type %d (want standard ADX type 3)", encodingType)
+		return fail(fmt.Errorf("unsupported ADX encoding type %d (want standard ADX type 3)", encodingType))
 	}
 	if blockSize != adxFrameSize || bitsPerSample != 4 {
-		return nil, fmt.Errorf("unsupported ADX frame format: block=%d bits=%d (want 18-byte / 4-bit)", blockSize, bitsPerSample)
+		return fail(fmt.Errorf("unsupported ADX frame format: block=%d bits=%d (want 18-byte / 4-bit)", blockSize, bitsPerSample))
 	}
 	if channels < 1 || channels > 2 {
-		return nil, fmt.Errorf("unsupported ADX channel count %d (want 1 or 2)", channels)
+		return fail(fmt.Errorf("unsupported ADX channel count %d (want 1 or 2)", channels))
 	}
 	if sampleRate <= 0 || totalSamples <= 0 {
-		return nil, fmt.Errorf("invalid ADX sample rate or sample count: %d Hz, %d samples", sampleRate, totalSamples)
+		return fail(fmt.Errorf("invalid ADX sample rate or sample count: %d Hz, %d samples", sampleRate, totalSamples))
 	}
 	// The first cut deliberately accepts only ordinary, unencrypted ADX v3.
 	// Other versions/flags need separate handling for encryption and loop metadata.
 	if version != 3 || flags != 0 {
-		return nil, fmt.Errorf("unsupported ADX version/flags: version=%d flags=0x%02x (want version 3, flags 0)", version, flags)
+		return fail(fmt.Errorf("unsupported ADX version/flags: version=%d flags=0x%02x (want version 3, flags 0)", version, flags))
 	}
 
-	frameGroupSize := blockSize * channels
-	blocks := (totalSamples + adxBlockSamples - 1) / adxBlockSamples
-	needed := blocks * frameGroupSize
-	if len(data)-headerSize < needed {
-		return nil, fmt.Errorf("ADX payload truncated: need %d bytes for %d samples, have %d", needed, totalSamples, len(data)-headerSize)
+	blocks := (int64(totalSamples) + adxBlockSamples - 1) / adxBlockSamples
+	groupSize := int64(blockSize * channels)
+	needed := blocks * groupSize
+	available := info.Size() - headerSize
+	if available < needed {
+		return fail(fmt.Errorf("ADX payload truncated: need %d bytes for %d samples, have %d", needed, totalSamples, available))
 	}
-	// Ignore any trailing padding/tag bytes after the number of blocks required
-	// by the declared sample count. Preserve the original complete ADX header.
-	frames := append([]byte(nil), data[headerSize:headerSize+needed]...)
+
+	// The ADX header is at most 65539 bytes due to its 16-bit length field.
+	// Retaining it is inexpensive; compressed frames remain on disk.
+	header := make([]byte, int(headerSize))
+	if _, err := f.ReadAt(header, 0); err != nil {
+		return fail(fmt.Errorf("read complete ADX header: %w", err))
+	}
+
 	return &ADX{
-		Header:        append([]byte(nil), data[:headerSize]...),
-		Frames:        frames,
+		File:          f,
+		Header:        header,
+		DataOffset:    headerSize,
+		DataSize:      needed,
 		SampleRate:    sampleRate,
 		Channels:      channels,
 		TotalSamples:  totalSamples,
@@ -78,21 +106,32 @@ func readADX(path string) (*ADX, error) {
 	}, nil
 }
 
+func (a *ADX) Close() error {
+	if a == nil || a.File == nil {
+		return nil
+	}
+	return a.File.Close()
+}
+
 type audioPacket struct {
-	Payload   []byte
+	Offset    int64
+	Size      int64
 	FrameTime uint32
 }
 
+// packets returns only packet descriptors. Audio bytes are read from the ADX
+// file when the muxer writes each packet, so memory use does not scale with the
+// duration or size of the audio track.
 func (a *ADX) packets() ([]audioPacket, error) {
-	groupSize := a.BlockSize * a.Channels
-	blocksTotal := len(a.Frames) / groupSize
+	groupSize := int64(a.BlockSize * a.Channels)
+	blocksTotal := (int64(a.TotalSamples) + adxBlockSamples - 1) / adxBlockSamples
 	var packets []audioPacket
-	blockPos := 0
+	blockPos := int64(0)
 	samplesBefore := int64(0)
 	for blockPos < blocksTotal {
 		// Choose block boundaries nearest to exact 1/30-second intervals.
 		interval := int64(len(packets) + 1)
-		target := int((interval*int64(a.SampleRate) + 480) / 960) // round(interval * rate / (32*30))
+		target := (interval*int64(a.SampleRate) + 480) / 960 // round(interval * rate / (32*30))
 		count := target - blockPos
 		if count < 1 {
 			count = 1
@@ -100,15 +139,17 @@ func (a *ADX) packets() ([]audioPacket, error) {
 		if blockPos+count > blocksTotal {
 			count = blocksTotal - blockPos
 		}
-		start := blockPos * groupSize
-		end := (blockPos + count) * groupSize
-		frameTime := uint32((samplesBefore*usmClock + int64(a.SampleRate)/2) / int64(a.SampleRate))
+		frameTime := (samplesBefore*usmClock + int64(a.SampleRate)/2) / int64(a.SampleRate)
+		if frameTime > int64(^uint32(0)) {
+			return nil, fmt.Errorf("ADX duration exceeds USM timestamp range")
+		}
 		packets = append(packets, audioPacket{
-			Payload:   append([]byte(nil), a.Frames[start:end]...),
-			FrameTime: frameTime,
+			Offset:    a.DataOffset + blockPos*groupSize,
+			Size:      count * groupSize,
+			FrameTime: uint32(frameTime),
 		})
 		blockPos += count
-		samplesBefore += int64(count * adxBlockSamples)
+		samplesBefore += count * adxBlockSamples
 	}
 	return packets, nil
 }
