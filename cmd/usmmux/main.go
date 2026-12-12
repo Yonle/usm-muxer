@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"usm-muxer/internal/usm"
+	"github.com/Yonle/usm-muxer/internal/usm"
 )
 
 func main() {
