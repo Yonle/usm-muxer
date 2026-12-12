@@ -10,12 +10,13 @@ import (
 )
 
 type mediaPacket struct {
-	Video     bool
-	Index     int
-	FrameTime uint32
-	Offset    int64
-	Size      int64
-	Keyframe  bool
+	Video       bool
+	Index       int
+	FrameTime   uint32
+	Offset      int64
+	Size        int64
+	Keyframe    bool
+	EndOfStream bool
 }
 
 // walkInterleaved merges the two already ordered packet timelines. It stores
@@ -45,8 +46,12 @@ func walkInterleaved(videoFrames []videoFrame, rate Rational, audioPackets []aud
 
 		packet := audioPackets[ai]
 		if err := visit(mediaPacket{
-			Video: false, Index: ai,
-			FrameTime: packet.FrameTime, Offset: packet.Offset, Size: packet.Size,
+			Video:       false,
+			Index:       ai,
+			FrameTime:   packet.FrameTime,
+			Offset:      packet.Offset,
+			Size:        packet.Size,
+			EndOfStream: packet.EndOfStream,
 		}); err != nil {
 			return err
 		}
@@ -147,6 +152,52 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		globalMinbuf += 16 - globalMinbuf%16
 	}
 
+	var seekMetadataTemplate []byte
+	var metadataEnd []byte
+
+	if keyframeCount > 0 {
+		var seekTemplate []utfPage
+
+		seekTemplate = make([]utfPage, 0, keyframeCount)
+
+		for i, frame := range video.Frames {
+			if frame.Key {
+				placeholderOffset := int64(len(seekTemplate) + 1)
+
+				seekTemplate = append(seekTemplate, page(
+					"VIDEO_SEEKINFO",
+					i64("ofs_byte", placeholderOffset),
+					u32("ofs_frmid", uint32(i)),
+					u16("num_skip", 0),
+					u16("resv", 0),
+				))
+			}
+		}
+
+		utfData, err := packUTF(seekTemplate)
+		if err != nil {
+			return Stats{}, fmt.Errorf("pack VIDEO_SEEKINFO template: %w", err)
+		}
+
+		seekMetadataTemplate, err = makeChunk(
+			"@SFV", 0, 3, 0,
+			videoRateField,
+			utfData,
+			metadataPadding(len(utfData)),
+		)
+		if err != nil {
+			return Stats{}, err
+		}
+
+		metadataEnd, err = makeSectionEnd(
+			"@SFV", 0, videoRateField,
+			"#METADATA END   ===============",
+		)
+		if err != nil {
+			return Stats{}, err
+		}
+	}
+
 	// Video and audio header pages use the names and fields found in
 	// independently generated USMs (WannaCRI's VIDEO_HDRINFO/AUDIO_HDRINFO).
 	framerateNumerator := int32(math.Round(rationalToFloat(video.Rate) * 1000))
@@ -158,14 +209,14 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		i32("disp_width", int32(video.Width)),
 		i32("disp_height", int32(video.Height)),
 		i32("scrn_width", 0),
-		i8("mpeg_dcprec", 0),
+		i8("mpeg_dcprec", 8),
 		i8("mpeg_codec", 1),
 		i32("alpha_type", 0),
 		i32("total_frames", int32(len(video.Frames))),
 		i32("framerate_n", framerateNumerator),
 		i32("framerate_d", 1000),
 		i32("metadata_count", boolInt32(keyframeCount > 0)),
-		i32("metadata_size", int32(keyframeCount)),
+		i32("metadata_size", int32(len(seekMetadataTemplate))),
 		i32("ixsize", int32(maxVideoChunk-8)),
 		i32("pre_padding", 0),
 		i32("max_picture_size", 0),
@@ -175,8 +226,8 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	audioHeaderPage := page("AUDIO_HDRINFO",
 		i8("audio_codec", 2),
 		i32("sampling_rate", int32(audio.SampleRate)),
-		i32("num_channels", int32(audio.Channels)),
 		i32("total_samples", int32(audio.TotalSamples)),
+		i8("num_channels", int8(audio.Channels)),
 		i32("metadata_count", 0),
 		i32("metadata_size", 0),
 		i32("ixsize", int32(maxAudioChunk-8)),
@@ -233,24 +284,8 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 			}
 		}
 	}
-	var seekMetadataTemplate []byte
-	if len(seekTemplate) > 0 {
-		utfData, err := packUTF(seekTemplate)
-		if err != nil {
-			return Stats{}, fmt.Errorf("pack VIDEO_SEEKINFO template: %w", err)
-		}
-		seekMetadataTemplate, err = makeChunk("@SFV", 0, 3, 0, videoRateField, utfData, metadataPadding(len(utfData)))
-		if err != nil {
-			return Stats{}, err
-		}
-	}
-	var metadataEnd []byte
-	if len(seekTemplate) > 0 {
-		metadataEnd, err = makeSectionEnd("@SFV", 0, videoRateField, "#METADATA END   ===============")
-		if err != nil {
-			return Stats{}, err
-		}
-	}
+
+	// Includes the type-3 chunk and metadata-end chunk for layout calculation.
 	metadataSize := int64(len(seekMetadataTemplate) + len(metadataEnd))
 	mediaStart := int64(sectorSize+preludeSize) + metadataSize
 	mediaCursor := mediaStart + int64(len(adxHeaderChunk))
@@ -298,6 +333,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 
 	outputName := filepath.Base(outputPath)
 	videoFields := []utfField{
+		i32("fmtver", 0),
 		str("filename", filepath.Base(videoPath)),
 		i32("filesize", int32(videoInfo.Size())),
 		i32("datasize", 0),
@@ -308,6 +344,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		i32("avbps", videoBitrate),
 	}
 	audioFields := []utfField{
+		i32("fmtver", 0),
 		str("filename", filepath.Base(audioPath)),
 		i32("filesize", int32(audioInfo.Size())),
 		i32("datasize", 0),
@@ -318,6 +355,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		i32("avbps", audioBitrate),
 	}
 	globalFields := []utfField{
+		i32("fmtver", 0),
 		str("filename", outputName),
 		i32("filesize", int32(fileSize)),
 		i32("datasize", 0),
@@ -393,9 +431,26 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 			}
 			return nil
 		}
-		if err := writeFileChunk(tmp, "@SFA", 0, 0, packet.FrameTime, usmClock, audio.File, packet.Offset, packet.Size); err != nil {
+		if packet.EndOfStream {
+			chunk, err := makeStreamChunk(
+				"@SFA", 0, 0,
+				packet.FrameTime, usmClock,
+				audio.EndFrame,
+			)
+			if err != nil {
+				return fmt.Errorf("build ADX EOF chunk: %w", err)
+			}
+			return write("ADX EOF frame", chunk)
+		}
+
+		if err := writeFileChunk(
+			tmp, "@SFA", 0, 0,
+			packet.FrameTime, usmClock,
+			audio.File, packet.Offset, packet.Size,
+		); err != nil {
 			return fmt.Errorf("write ADX packet %d: %w", packet.Index, err)
 		}
+
 		return nil
 	})
 	if writeErr != nil {

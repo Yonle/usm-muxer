@@ -1,6 +1,7 @@
 package usm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 type ADX struct {
 	File          *os.File
 	Header        []byte
+	EndFrame      []byte
 	DataOffset    int64
 	DataSize      int64
 	SampleRate    int
@@ -19,6 +21,14 @@ type ADX struct {
 	TotalSamples  int
 	BlockSize     int
 	BitsPerSample int
+}
+
+var adxEOFFrame = [...]byte{
+	0x80, 0x01, 0x00, 0x0e,
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00,
 }
 
 func readADX(path string) (*ADX, error) {
@@ -86,6 +96,41 @@ func readADX(path string) (*ADX, error) {
 		return fail(fmt.Errorf("ADX payload truncated: need %d bytes for %d samples, have %d", needed, totalSamples, available))
 	}
 
+	trailing := available - needed
+
+	var endFrame []byte
+
+	switch trailing {
+	case 0:
+		// Some ADX inputs omit the EOF dummy frame.
+		// Generate the standard 18-byte terminator.
+		endFrame = append([]byte(nil), adxEOFFrame[:]...)
+
+	case int64(len(adxEOFFrame)):
+		var frame [18]byte
+
+		if _, err := f.ReadAt(frame[:], headerSize+needed); err != nil {
+			return fail(fmt.Errorf("read ADX EOF frame: %w", err))
+		}
+
+		// Verify the EOF marker and its declared length.
+		if !bytes.Equal(frame[:4], adxEOFFrame[:4]) {
+			return fail(fmt.Errorf(
+				"invalid ADX trailing frame: %x",
+				frame[:4],
+			))
+		}
+
+		// Preserve the original bytes.
+		endFrame = append([]byte(nil), frame[:]...)
+
+	default:
+		return fail(fmt.Errorf(
+			"unsupported ADX trailing data: %d bytes after sample payload (want 0 or 18)",
+			trailing,
+		))
+	}
+
 	// The ADX header is at most 65539 bytes due to its 16-bit length field.
 	// Retaining it is inexpensive; compressed frames remain on disk.
 	header := make([]byte, int(headerSize))
@@ -96,6 +141,7 @@ func readADX(path string) (*ADX, error) {
 	return &ADX{
 		File:          f,
 		Header:        header,
+		EndFrame:      endFrame,
 		DataOffset:    headerSize,
 		DataSize:      needed,
 		SampleRate:    sampleRate,
@@ -114,9 +160,10 @@ func (a *ADX) Close() error {
 }
 
 type audioPacket struct {
-	Offset    int64
-	Size      int64
-	FrameTime uint32
+	Offset      int64
+	Size        int64
+	FrameTime   uint32
+	EndOfStream bool
 }
 
 // packets returns only packet descriptors. Audio bytes are read from the ADX
@@ -151,5 +198,25 @@ func (a *ADX) packets() ([]audioPacket, error) {
 		blockPos += count
 		samplesBefore += count * adxBlockSamples
 	}
+
+	if len(a.EndFrame) != len(adxEOFFrame) {
+		return nil, fmt.Errorf(
+			"invalid ADX EOF frame size: %d",
+			len(a.EndFrame),
+		)
+	}
+
+	endFrameTime := (int64(a.TotalSamples)*usmClock + int64(a.SampleRate)/2) / int64(a.SampleRate)
+
+	if endFrameTime > int64(^uint32(0)) {
+		return nil, fmt.Errorf("ADX end timestamp exceeds USM timestamp range")
+	}
+
+	packets = append(packets, audioPacket{
+		Offset:      a.DataOffset + a.DataSize,
+		Size:        int64(len(a.EndFrame)),
+		FrameTime:   uint32(endFrameTime),
+		EndOfStream: true,
+	})
 	return packets, nil
 }

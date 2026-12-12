@@ -145,11 +145,14 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		cleanup()
 		return nil, fmt.Errorf("FFmpeg extracted an empty MPEG-1 elementary stream")
 	}
+	patchedSize := info.Size()
+
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		cleanup()
-		return nil, fmt.Errorf("rewind MPEG-1 spool: %w", err)
+		return nil, fmt.Errorf("rewind patched MPEG-1 spool: %w", err)
 	}
-	frames, err := scanMPEG1Pictures(spool, info.Size())
+
+	frames, err := scanMPEG1Pictures(spool, patchedSize)
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -158,7 +161,7 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 	return &videoInput{
 		File: spool, TempPath: spoolPath,
 		Width: stream.Width, Height: stream.Height, Rate: rate,
-		Frames: frames, Size: info.Size(),
+		Frames: frames, Size: patchedSize,
 	}, nil
 }
 
@@ -180,6 +183,7 @@ func scanMPEG1Pictures(r io.Reader, size int64) ([]videoFrame, error) {
 	var currentKey bool
 	var keyByteAt int64 = -1
 	var haveCurrentKey bool
+	var pendingPrefix int64 = -1
 
 	for {
 		n, readErr := reader.Read(buf)
@@ -191,28 +195,58 @@ func scanMPEG1Pictures(r io.Reader, size int64) ([]videoFrame, error) {
 			}
 
 			window = (window << 8) | uint32(b)
-			if pos >= 3 && window == 0x00000100 {
-				picturePos := pos - 3
-				if havePicture {
-					if !haveCurrentKey {
-						return nil, fmt.Errorf("truncated MPEG-1 picture header at offset %d", currentStart)
+			if pos >= 3 && window&0xffffff00 == 0x00000100 {
+				code := byte(window)
+				codePos := pos - 3
+
+				switch code {
+				case 0x00: // picture_start_code
+					picturePos := codePos
+					if havePicture {
+						boundary := picturePos
+
+						if pendingPrefix > currentStart &&
+							pendingPrefix < picturePos {
+							boundary = pendingPrefix
+						}
+
+						if !haveCurrentKey {
+							return nil, fmt.Errorf(
+								"truncated MPEG-1 picture header at offset %d",
+								currentStart,
+							)
+						}
+						if boundary <= currentStart {
+							return nil, fmt.Errorf(
+								"invalid MPEG-1 picture boundaries at offset %d",
+								boundary,
+							)
+						}
+
+						frames = append(frames, videoFrame{
+							Offset: currentStart,
+							Size:   boundary - currentStart,
+							Key:    currentKey,
+						})
+
+						currentStart = boundary
+					} else {
+						havePicture = true
+						currentStart = 0
 					}
-					if picturePos <= currentStart {
-						return nil, fmt.Errorf("invalid MPEG-1 picture boundaries at offset %d", picturePos)
+
+					pendingPrefix = -1
+					currentKey = false
+					haveCurrentKey = false
+					keyByteAt = picturePos + 5
+
+				case 0xB2, 0xB3, 0xB5, 0xB8:
+					// User data, sequence header, extension, or GOP header.
+					// Keep the earliest prefix associated with the next picture.
+					if havePicture && pendingPrefix < 0 {
+						pendingPrefix = codePos
 					}
-					frames = append(frames, videoFrame{
-						Offset: currentStart,
-						Size:   picturePos - currentStart,
-						Key:    currentKey,
-					})
-					currentStart = picturePos
-				} else {
-					havePicture = true
-					currentStart = 0
 				}
-				currentKey = false
-				haveCurrentKey = false
-				keyByteAt = picturePos + 5
 			}
 			pos++
 		}

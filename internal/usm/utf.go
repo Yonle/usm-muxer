@@ -137,20 +137,42 @@ func packUTF(pages []utfPage) ([]byte, error) {
 	}
 
 	// The descriptor records are 5 bytes: occurrence/type + string-name offset.
+	// First: generate column descriptors and shared values.
 	for fi, f := range fields {
 		if common[fi] {
-			shared = append(shared, (f.value.typ | (1 << 5)))
-			shared = binary.BigEndian.AppendUint32(shared, nameOffsets[fi])
-			if err := appendUTFValue(&shared, &stringsData, &byteArray, f.value); err != nil {
-				return nil, fmt.Errorf("field %s: %w", f.name, err)
+			shared = append(shared, f.value.typ|(1<<5))
+			shared = binary.BigEndian.AppendUint32(
+				shared, nameOffsets[fi],
+			)
+
+			if err := appendUTFValue(
+				&shared, &stringsData, &byteArray, f.value,
+			); err != nil {
+				return nil, err
 			}
 		} else {
-			shared = append(shared, (f.value.typ | (2 << 5)))
-			shared = binary.BigEndian.AppendUint32(shared, nameOffsets[fi])
-			for _, p := range pages {
-				if err := appendUTFValue(&unique, &stringsData, &byteArray, p.fields[fi].value); err != nil {
-					return nil, fmt.Errorf("field %s: %w", f.name, err)
-				}
+			shared = append(shared, f.value.typ|(2<<5))
+			shared = binary.BigEndian.AppendUint32(
+				shared, nameOffsets[fi],
+			)
+		}
+	}
+
+	// Then: generate row data in row-major order.
+	for _, p := range pages {
+		for fi := range fields {
+			if common[fi] {
+				continue
+			}
+
+			if err := appendUTFValue(
+				&unique, &stringsData, &byteArray,
+				p.fields[fi].value,
+			); err != nil {
+				return nil, fmt.Errorf(
+					"field %s: %w",
+					fields[fi].name, err,
+				)
 			}
 		}
 	}
