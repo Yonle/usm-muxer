@@ -75,6 +75,10 @@ func streamChunkSize(payloadSize int64) (int64, error) {
 // writeFileChunk writes a file-backed media packet without materializing the
 // packet or its padded USM chunk in memory. io.CopyN uses a bounded copy buffer.
 func writeFileChunk(w io.Writer, id string, channel, payloadType byte, frameTime, frameRate uint32, src *os.File, offset, payloadSize int64) error {
+	return writeFileChunkWithEncryption(w, id, channel, payloadType, frameTime, frameRate, src, offset, payloadSize, nil)
+}
+
+func writeFileChunkWithEncryption(w io.Writer, id string, channel, payloadType byte, frameTime, frameRate uint32, src *os.File, offset, payloadSize int64, keys *encryptionKeys) error {
 	if src == nil {
 		return fmt.Errorf("nil source file for %s chunk", id)
 	}
@@ -89,8 +93,22 @@ func writeFileChunk(w io.Writer, id string, channel, payloadType byte, frameTime
 	if err := writeFull(w, header); err != nil {
 		return fmt.Errorf("write %s header: %w", id, err)
 	}
-	if _, err := io.CopyN(w, io.NewSectionReader(src, offset, payloadSize), payloadSize); err != nil {
-		return fmt.Errorf("copy %s payload at offset %d (%d bytes): %w", id, offset, payloadSize, err)
+	section := io.NewSectionReader(src, offset, payloadSize)
+	var copyErr error
+	if keys != nil && (payloadType == 0 || payloadType == 1) && !(id == "@SFA" && payloadType == 1) {
+		switch id {
+		case "@SFV", "@ALP":
+			copyErr = writeEncryptedVideoPayload(w, section, payloadSize, keys.video)
+		case "@SFA":
+			copyErr = writeEncryptedAudioPayload(w, section, payloadSize, keys.audio)
+		default:
+			_, copyErr = io.CopyN(w, section, payloadSize)
+		}
+	} else {
+		_, copyErr = io.CopyN(w, section, payloadSize)
+	}
+	if copyErr != nil {
+		return fmt.Errorf("copy %s payload at offset %d (%d bytes): %w", id, offset, payloadSize, copyErr)
 	}
 	if padding > 0 {
 		var zeros [0x20]byte

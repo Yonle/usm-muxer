@@ -61,6 +61,12 @@ func walkInterleaved(videoFrames []videoFrame, rate Rational, audioPackets []aud
 }
 
 func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error) {
+	var encryption *encryptionKeys
+	if cfg.EncryptionKey != 0 {
+		derived := deriveEncryptionKeys(cfg.EncryptionKey)
+		encryption = &derived
+	}
+
 	ctx := context.Background()
 	video, err := readVideo(ctx, videoPath, cfg.FFmpeg, cfg.FFprobe)
 	if err != nil {
@@ -406,6 +412,11 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	write := func(label string, b []byte) error {
+		if encryption != nil {
+			if err := encryptChunkPayloadInPlace(b, *encryption); err != nil {
+				return fmt.Errorf("encrypt %s: %w", label, err)
+			}
+		}
 		if err := writeFull(tmp, b); err != nil {
 			return fmt.Errorf("write %s: %w", label, err)
 		}
@@ -433,7 +444,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	}
 	writeErr := walkInterleaved(video.Frames, video.Rate, audioPackets, func(packet mediaPacket) error {
 		if packet.Video {
-			if err := writeFileChunk(tmp, "@SFV", 0, 0, packet.FrameTime, videoRateField, video.File, packet.Offset, packet.Size); err != nil {
+			if err := writeFileChunkWithEncryption(tmp, "@SFV", 0, 0, packet.FrameTime, videoRateField, video.File, packet.Offset, packet.Size, encryption); err != nil {
 				return fmt.Errorf("write video picture %d: %w", packet.Index, err)
 			}
 			return nil
@@ -450,10 +461,10 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 			return write("ADX EOF frame", chunk)
 		}
 
-		if err := writeFileChunk(
+		if err := writeFileChunkWithEncryption(
 			tmp, "@SFA", 0, 0,
 			packet.FrameTime, usmClock,
-			audio.File, packet.Offset, packet.Size,
+			audio.File, packet.Offset, packet.Size, encryption,
 		); err != nil {
 			return fmt.Errorf("write ADX packet %d: %w", packet.Index, err)
 		}

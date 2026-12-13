@@ -23,7 +23,13 @@ Requirements: Go 1.22+ and `ffmpeg`/`ffprobe` available in `PATH`. H.264 input a
 ./usmmux -video input.mp4 -audio input.adx -o output.usm
 ```
 
-Override executable paths with `-ffmpeg` and `-ffprobe`.
+Enable USM packet encryption by supplying a shared key. The key accepts decimal or `0x`-prefixed hexadecimal notation:
+
+```sh
+./usmmux -video input.mp4 -audio input.adx -o output.usm -key 0x123456789ABCDEF0
+```
+
+Omit `-key`, or pass `-key 0`, to write an unencrypted USM. Only the lower 56 bits participate in key derivation; the CLI warns when higher bits are set. Override executable paths with `-ffmpeg` and `-ffprobe`.
 
 ## Current implementation
 
@@ -38,6 +44,7 @@ Override executable paths with `-ffmpeg` and `-ffprobe`.
 - ADX EOF termination: existing 18-byte EOF frames are preserved; inputs without one receive a generated terminator.
 - Audio/video chunks interleaved on a 3 kHz clock.
 - `0x800`-byte CRID header sector and `0x20`-byte media-chunk alignment.
+- Optional CRI-compatible packet encryption using a shared 64-bit key (the lower 56 bits are effective).
 - Temporary-file output followed by rename, so a failed mux does not leave a partially written destination.
 - File-backed media handling: video is spooled to a temporary `.m1v` or `.264` file, ADX frames are read from the original `.adx`, and media chunks are copied to the output with bounded-size buffers.
 - Two-pass layout: the first pass scans picture/access-unit boundaries and calculates packet sizes/seek offsets; the second pass writes chunks directly to the output file.
@@ -108,12 +115,34 @@ The current metadata layout includes the following compatibility details:
 
 These layouts are based on observations from existing USM files and interoperability testing. In particular, the H.264 `mpeg_dcprec` value should be treated as an observed compatibility value, not a general codec requirement.
 
+### USM packet encryption
+
+The muxer can optionally encrypt media payloads using the packet transform implemented by `usmbreak`. Encryption is enabled by setting a non-zero `Config.EncryptionKey`; zero leaves the output unencrypted:
+
+```go
+cfg := usm.Config{
+    EncryptionKey: 0x123456789ABCDEF0,
+}
+```
+
+Only the lower 56 bits of the supplied `uint64` participate in key derivation. Separate 64-byte video and 32-byte audio keys are derived from that shared key.
+
+The implementation follows the observed packet rules:
+
+- `@SFV` video payloads shorter than `0x240` bytes are left unchanged. Eligible packets retain their first `0x40` payload bytes, and the remaining bytes use the rolling XOR transform. The rolling state is reset from the derived video key for each packet.
+- `@SFA` audio stream-data payloads shorter than `0x141` bytes are left unchanged. Eligible packets retain their first `0x140` payload bytes; the remainder is XORed against the repeating 32-byte audio key.
+- `@SFA` `AUDIO_HDRINFO` header chunks are left unchanged, matching `usmbreak`. CRID, metadata, chunk headers, padding, and section-end chunks are also left unchanged.
+
+Encryption is performed while writing file-backed media, using bounded buffers rather than loading a complete video frame or audio packet into memory. The transform does not change packet sizes or offsets. This is the CRI USM compatibility transform, not modern cryptographic protection; it should not be treated as a secure way to protect confidential media.
+
+The CLI exposes the same setting through `-key`. It accepts decimal or `0x`-prefixed hexadecimal input; zero disables encryption. The CLI warns if bits above the effective lower 56 are set.
+
 ## Limitations
 
 - Video input must be an MP4 whose first video stream probes as `mpeg1video` or `h264`; MPEG-2, MPEG-4 Visual, VP9, and other codecs are rejected.
 - H.264 extraction requires FFmpeg's `h264_mp4toannexb` and `h264_metadata` bitstream filters. The access-unit scanner relies on AUD NAL units inserted during extraction.
 - ADX input must be ordinary, unencrypted type 3 with 18-byte blocks and 4 bits/sample. Only mono and stereo are supported.
-- No USM encryption, alpha, subtitles, HCA, additional tracks, or alternate codec layouts.
+- No USM decryption, alpha, subtitles, HCA, additional audio tracks, or alternate codec layouts. Encryption currently covers the supported MPEG-1/H.264 video and ADX audio paths only.
 - Video is treated as constant-frame-rate. The current VFR check compares FFprobe's average and nominal frame rates; unusual but valid stream time bases may need special handling.
 - Video packet timestamps are generated from access-unit/picture order and the probed frame rate; source packet PTS/DTS values are not preserved. MPEG-1 streams with complex B-picture/reordering behavior and H.264 streams with B-pictures/reordering need validation against target playback software.
 - H.264 access-unit boundaries are identified through AUD NAL units rather than parsing slice headers. Streams or FFmpeg builds that do not produce the expected AUD-delimited Annex B output are unsupported by this scanner.
@@ -124,6 +153,12 @@ These layouts are based on observations from existing USM files and interoperabi
 - Video extraction currently requires temporary disk space approximately equal to the extracted video elementary stream, in addition to the final USM output.
 
 ## Validation
+
+Run the Go unit tests:
+
+```sh
+go test ./...
+```
 
 Run the synthetic end-to-end test (requires FFmpeg with MPEG-1 and ADX encoders):
 

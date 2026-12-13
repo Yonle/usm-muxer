@@ -246,8 +246,11 @@ func TestReadADXAndPacketize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(packets) != 1 || packets[0].Offset != int64(len(header)) || packets[0].Size != int64(len(payload)) {
-		t.Fatalf("unexpected ADX packet descriptor: %+v", packets)
+	if len(packets) != 2 || packets[0].Offset != int64(len(header)) || packets[0].Size != int64(len(payload)) {
+		t.Fatalf("unexpected ADX packet descriptors: %+v", packets)
+	}
+	if !packets[1].EndOfStream || packets[1].Offset != int64(len(header)+len(payload)) || packets[1].Size != int64(len(adxEOFFrame)) {
+		t.Fatalf("unexpected ADX EOF descriptor: %+v", packets[1])
 	}
 	got := make([]byte, packets[0].Size)
 	if _, err := adx.File.ReadAt(got, packets[0].Offset); err != nil {

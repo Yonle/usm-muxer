@@ -28,6 +28,10 @@ const (
 type Config struct {
 	FFmpeg  string
 	FFprobe string
+
+	// EncryptionKey enables CRI USM packet encryption when non-zero. Only
+	// the lower 56 bits are used, matching usmbreak's key derivation.
+	EncryptionKey uint64
 }
 
 type Stats struct {
