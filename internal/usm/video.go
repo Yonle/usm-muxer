@@ -22,11 +22,21 @@ type videoFrame struct {
 type videoInput struct {
 	File     *os.File
 	TempPath string
+	Codec    videoCodec
 	Width    int
 	Height   int
 	Rate     Rational
 	Frames   []videoFrame
 	Size     int64
+}
+
+func (v *videoInput) dcPrecision() int8 {
+	if v != nil && v.Codec == videoCodecH264 {
+		// Observed in CRI-generated H.264 USMs. This field is retained even
+		// though it is not used to decode H.264 itself.
+		return 11
+	}
+	return 8
 }
 
 func (v *videoInput) Close() error {
@@ -83,11 +93,17 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		return nil, fmt.Errorf("MP4 has no video stream")
 	}
 	stream := probe.Streams[0]
-	if stream.CodecName != "mpeg1video" {
-		return nil, fmt.Errorf("input video codec is %q; this muxer requires mpeg1video", stream.CodecName)
+	var codec videoCodec
+	switch stream.CodecName {
+	case "mpeg1video":
+		codec = videoCodecMPEG1
+	case "h264":
+		codec = videoCodecH264
+	default:
+		return nil, fmt.Errorf("input video codec is %q; this muxer requires mpeg1video or h264", stream.CodecName)
 	}
 	if stream.Width <= 0 || stream.Height <= 0 {
-		return nil, fmt.Errorf("invalid MPEG-1 dimensions %dx%d", stream.Width, stream.Height)
+		return nil, fmt.Errorf("invalid video dimensions %dx%d", stream.Width, stream.Height)
 	}
 	rateText := stream.AvgFrameRate
 	if rateText == "" || rateText == "0/0" {
@@ -95,21 +111,25 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 	}
 	rate, err := parseRational(rateText)
 	if err != nil {
-		return nil, fmt.Errorf("read MPEG-1 frame rate: %w", err)
+		return nil, fmt.Errorf("read video frame rate: %w", err)
 	}
 	if stream.AvgFrameRate != "" && stream.AvgFrameRate != "0/0" && stream.RFrameRate != "" && stream.RFrameRate != "0/0" {
 		rFrameRate, parseErr := parseRational(stream.RFrameRate)
 		if parseErr == nil && rate.Num*rFrameRate.Den != rFrameRate.Num*rate.Den {
-			return nil, fmt.Errorf("variable-frame-rate MPEG-1 input is not supported (avg_frame_rate=%s, r_frame_rate=%s)", stream.AvgFrameRate, stream.RFrameRate)
+			return nil, fmt.Errorf("variable-frame-rate video input is not supported (avg_frame_rate=%s, r_frame_rate=%s)", stream.AvgFrameRate, stream.RFrameRate)
 		}
 	}
 
 	// Spool the copied elementary stream to disk. This avoids buffering the
-	// complete video in cmd.Output() and lets the muxer seek to one picture at
-	// a time during its output pass.
-	spool, err := os.CreateTemp("", "usmmux-video-*.m1v")
+	// complete video in cmd.Output() and lets the muxer seek to one access unit
+	// at a time during its output pass.
+	spoolSuffix := "m1v"
+	if codec == videoCodecH264 {
+		spoolSuffix = "264"
+	}
+	spool, err := os.CreateTemp("", "usmmux-video-*."+spoolSuffix)
 	if err != nil {
-		return nil, fmt.Errorf("create MPEG-1 spool file: %w", err)
+		return nil, fmt.Errorf("create video spool file: %w", err)
 	}
 	spoolPath := spool.Name()
 	cleanup := func() {
@@ -117,11 +137,26 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		_ = os.Remove(spoolPath)
 	}
 
-	cmd := exec.CommandContext(ctx, ffmpeg,
+	args := []string{
 		"-hide_banner", "-loglevel", "error", "-i", mp4Path,
 		"-map", "0:v:0", "-c:v", "copy", "-an", "-sn", "-dn",
-		"-f", "mpeg1video", "pipe:1",
-	)
+	}
+	switch codec {
+	case videoCodecMPEG1:
+		args = append(args, "-f", "mpeg1video", "pipe:1")
+	case videoCodecH264:
+		// USM stores each H.264 access unit in its own @SFV data chunk.
+		// Convert MP4's length-prefixed NAL units to Annex B and insert AUD
+		// NALs so the elementary stream can be split without re-encoding.
+		args = append(args,
+			"-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert",
+			"-f", "h264", "pipe:1",
+		)
+	default:
+		cleanup()
+		return nil, fmt.Errorf("unsupported internal video codec %d", codec)
+	}
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	var stderr bytes.Buffer
 	cmd.Stdout = spool
 	cmd.Stderr = &stderr
@@ -134,35 +169,145 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 	}
 	if err := spool.Sync(); err != nil {
 		cleanup()
-		return nil, fmt.Errorf("sync MPEG-1 spool: %w", err)
+		return nil, fmt.Errorf("sync video spool: %w", err)
 	}
 	info, err := spool.Stat()
 	if err != nil {
 		cleanup()
-		return nil, fmt.Errorf("stat MPEG-1 spool: %w", err)
+		return nil, fmt.Errorf("stat video spool: %w", err)
 	}
 	if info.Size() == 0 {
 		cleanup()
-		return nil, fmt.Errorf("FFmpeg extracted an empty MPEG-1 elementary stream")
+		return nil, fmt.Errorf("FFmpeg extracted an empty video elementary stream")
 	}
-	patchedSize := info.Size()
+	streamSize := info.Size()
 
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		cleanup()
-		return nil, fmt.Errorf("rewind patched MPEG-1 spool: %w", err)
+		return nil, fmt.Errorf("rewind video spool: %w", err)
 	}
 
-	frames, err := scanMPEG1Pictures(spool, patchedSize)
+	var frames []videoFrame
+	switch codec {
+	case videoCodecMPEG1:
+		frames, err = scanMPEG1Pictures(spool, streamSize)
+	case videoCodecH264:
+		frames, err = scanH264AccessUnits(spool, streamSize)
+	}
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
 
 	return &videoInput{
-		File: spool, TempPath: spoolPath,
+		File: spool, TempPath: spoolPath, Codec: codec,
 		Width: stream.Width, Height: stream.Height, Rate: rate,
-		Frames: frames, Size: patchedSize,
+		Frames: frames, Size: streamSize,
 	}, nil
+}
+
+// scanH264AccessUnits scans an Annex B H.264 stream whose access units are
+// separated by AUD NAL units. readVideo inserts those AUDs with FFmpeg's
+// h264_metadata bitstream filter, avoiding a partial in-house H.264 slice
+// header parser. Only offsets, sizes and IDR flags are retained.
+func scanH264AccessUnits(r io.Reader, size int64) ([]videoFrame, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("empty H.264 elementary stream")
+	}
+
+	reader := bufio.NewReaderSize(r, 256*1024)
+	buf := make([]byte, 256*1024)
+	frames := make([]videoFrame, 0, 1024)
+
+	var pos int64
+	var zeroRun int64
+	var awaitingNALHeader bool
+	var pendingPrefixStart int64
+	var haveAccessUnit bool
+	var currentStart int64
+	var currentKey bool
+
+	for {
+		n, readErr := reader.Read(buf)
+		for i := 0; i < n; i++ {
+			b := buf[i]
+
+			if awaitingNALHeader {
+				if b&0x80 != 0 {
+					return nil, fmt.Errorf("invalid H.264 NAL header at offset %d: forbidden_zero_bit is set", pos)
+				}
+
+				nalType := b & 0x1f
+				switch nalType {
+				case 5: // IDR picture; safe random-access point.
+					currentKey = true
+				case 9: // Access unit delimiter.
+					if haveAccessUnit {
+						if pendingPrefixStart <= currentStart {
+							return nil, fmt.Errorf("invalid H.264 access-unit boundary at offset %d", pendingPrefixStart)
+						}
+						frames = append(frames, videoFrame{
+							Offset: currentStart,
+							Size:   pendingPrefixStart - currentStart,
+							Key:    currentKey,
+						})
+						currentStart = pendingPrefixStart
+						currentKey = false
+					} else {
+						// Keep any leading parameter sets or other prefix bytes
+						// with the first access unit.
+						currentStart = 0
+						haveAccessUnit = true
+					}
+				}
+				awaitingNALHeader = false
+			}
+
+			if b == 0 {
+				zeroRun++
+				pos++
+				continue
+			}
+			if b == 1 && zeroRun >= 2 {
+				// Include all leading_zero_8bits/trailing_zero_8bits with the
+				// start code. This also handles both 3- and 4-byte prefixes.
+				pendingPrefixStart = pos - zeroRun
+				awaitingNALHeader = true
+			}
+			zeroRun = 0
+			pos++
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("scan H.264 elementary stream: %w", readErr)
+		}
+		if n == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
+
+	if pos != size {
+		return nil, fmt.Errorf("H.264 spool size changed while scanning: expected %d bytes, read %d", size, pos)
+	}
+	if awaitingNALHeader {
+		return nil, fmt.Errorf("truncated H.264 Annex B start code at end of stream")
+	}
+	if !haveAccessUnit {
+		return nil, fmt.Errorf("could not find H.264 access-unit delimiters in extracted stream")
+	}
+	if size <= currentStart {
+		return nil, fmt.Errorf("empty final H.264 access unit at offset %d", currentStart)
+	}
+
+	frames = append(frames, videoFrame{
+		Offset: currentStart,
+		Size:   size - currentStart,
+		Key:    currentKey,
+	})
+	return frames, nil
 }
 
 // scanMPEG1Pictures scans an elementary stream with a fixed-size buffer and

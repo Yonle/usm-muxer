@@ -6,6 +6,13 @@ import (
 	"strings"
 )
 
+type videoCodec int8
+
+const (
+	videoCodecMPEG1 videoCodec = 1
+	videoCodecH264  videoCodec = 5
+)
+
 const (
 	sectorSize      = 0x800
 	chunkHeaderSize = 0x20
@@ -54,7 +61,7 @@ func (r Rational) frameTime(frame int) uint32 {
 	if !r.valid() || frame <= 0 {
 		return 0
 	}
-	// MPEG-1 media timestamps in USM are represented on a 3 kHz clock.
+	// Video media timestamps in USM are represented on a 3 kHz clock.
 	v := new(big.Rat).SetFrac(big.NewInt(int64(frame)*usmClock*r.Den), big.NewInt(r.Num))
 	f, _ := v.Float64()
 	if f < 0 {

@@ -201,6 +201,13 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 	// Video and audio header pages use the names and fields found in
 	// independently generated USMs (WannaCRI's VIDEO_HDRINFO/AUDIO_HDRINFO).
 	framerateNumerator := int32(math.Round(rationalToFloat(video.Rate) * 1000))
+	framerateDenominator := int32(1000)
+	if video.Codec == videoCodecH264 {
+		// CRI-generated H.264 headers preserve the source rational (for
+		// example, 30000/1001) rather than normalizing it to a /1000 rate.
+		framerateNumerator = int32(video.Rate.Num)
+		framerateDenominator = int32(video.Rate.Den)
+	}
 	videoHeaderPage := page("VIDEO_HDRINFO",
 		i32("width", int32(video.Width)),
 		i32("height", int32(video.Height)),
@@ -209,12 +216,12 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		i32("disp_width", int32(video.Width)),
 		i32("disp_height", int32(video.Height)),
 		i32("scrn_width", 0),
-		i8("mpeg_dcprec", 8),
-		i8("mpeg_codec", 1),
+		i8("mpeg_dcprec", video.dcPrecision()),
+		i8("mpeg_codec", int8(video.Codec)),
 		i32("alpha_type", 0),
 		i32("total_frames", int32(len(video.Frames))),
 		i32("framerate_n", framerateNumerator),
-		i32("framerate_d", 1000),
+		i32("framerate_d", framerateDenominator),
 		i32("metadata_count", boolInt32(keyframeCount > 0)),
 		i32("metadata_size", int32(len(seekMetadataTemplate))),
 		i32("ixsize", int32(maxVideoChunk-8)),

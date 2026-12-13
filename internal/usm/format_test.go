@@ -153,6 +153,67 @@ func TestScanMPEG1PictureStartCodeAcrossBufferBoundary(t *testing.T) {
 	}
 }
 
+func TestScanH264AccessUnits(t *testing.T) {
+	var data []byte
+	appendNAL := func(startCode []byte, header byte, payload ...byte) {
+		data = append(data, startCode...)
+		data = append(data, header)
+		data = append(data, payload...)
+	}
+
+	// First unit carries parameter sets and an IDR picture with two slices.
+	appendNAL([]byte{0, 0, 0, 1}, 0x09, 0xf0) // AUD
+	appendNAL([]byte{0, 0, 1}, 0x67, 0x42)    // SPS
+	appendNAL([]byte{0, 0, 1}, 0x68, 0xce)    // PPS
+	appendNAL([]byte{0, 0, 1}, 0x65, 0x88)    // IDR slice 1
+	appendNAL([]byte{0, 0, 1}, 0x65, 0x99)    // IDR slice 2
+
+	// Second unit has two non-IDR slices.
+	appendNAL([]byte{0, 0, 0, 1}, 0x09, 0xf0) // AUD
+	appendNAL([]byte{0, 0, 1}, 0x41, 0xaa)
+	appendNAL([]byte{0, 0, 1}, 0x41, 0xbb)
+
+	// Third unit is another IDR random-access point.
+	appendNAL([]byte{0, 0, 1}, 0x09, 0xf0) // AUD
+	appendNAL([]byte{0, 0, 1}, 0x65, 0xcc)
+
+	frames, err := scanH264AccessUnits(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 3 {
+		t.Fatalf("got %d access units, want 3: %+v", len(frames), frames)
+	}
+	if !frames[0].Key || frames[1].Key || !frames[2].Key {
+		t.Fatalf("IDR flags = [%v %v %v], want [true false true]", frames[0].Key, frames[1].Key, frames[2].Key)
+	}
+
+	var rebuilt []byte
+	for _, frame := range frames {
+		rebuilt = append(rebuilt, data[frame.Offset:frame.Offset+frame.Size]...)
+	}
+	if !bytes.Equal(rebuilt, data) {
+		t.Fatal("access-unit references did not cover the original elementary stream")
+	}
+}
+
+func TestScanH264AccessUnitDelimiterAcrossBufferBoundary(t *testing.T) {
+	data := []byte{0, 0, 1, 0x09, 0xf0}
+	data = append(data, bytes.Repeat([]byte{0x55}, 256*1024-len(data)-2)...)
+	data = append(data, 0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 0x88)
+
+	frames, err := scanH264AccessUnits(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 || frames[0].Key || !frames[1].Key {
+		t.Fatalf("unexpected access-unit scan result: %+v", frames)
+	}
+	if frames[0].Size+frames[1].Size != int64(len(data)) {
+		t.Fatalf("access-unit sizes do not cover stream: %+v", frames)
+	}
+}
+
 func TestReadADXAndPacketize(t *testing.T) {
 	header := make([]byte, 36)
 	binary.BigEndian.PutUint16(header[0:2], 0x8000)
