@@ -1,159 +1,177 @@
 # usm-muxer
 
-An experimental Go USM muxer and packet decryptor for **MPEG-1 Video or H.264 + CRI ADX** files.
+An experimental Go implementation of a CRI USM muxer and packet decryptor.
 
-It accepts:
+The muxer combines **MPEG-1 Video or H.264/AVC** with **CRI ADX audio** into a USM file. The decryptor reverses the supported CRI USM packet-encryption transform without demuxing or decoding the media.
 
-- An MP4 whose first video stream is MPEG-1 Video (`mpeg1video`) or H.264/AVC (`h264`).
-- A standard, unencrypted ADX type-3 audio file (18-byte blocks, 4 bits/sample, mono or stereo).
+The project is intended for format research and interoperability testing. A file that FFmpeg can demux is not automatically guaranteed to work in every CRIWARE runtime or game.
 
-It does not decode or re-encode either media stream. FFmpeg/FFprobe are used to inspect the MP4 and stream-copy its video into a temporary elementary-stream file. For H.264, FFmpeg bitstream filters convert MP4's length-prefixed AVC samples to Annex B and insert access-unit delimiters (AUDs); this changes the bitstream representation but does not re-encode the video. ADX parsing, CRI `@UTF` serialization, USM chunk creation, metadata, seek records, and interleaving are implemented in Go using the standard library.
+## Features at a glance
+
+| Area | Current support |
+| --- | --- |
+| Video input | MP4 with MPEG-1 Video (`mpeg1video`) or H.264/AVC (`h264`) as its first video stream |
+| Audio input | Standard, unencrypted ADX type 3; 18-byte blocks; 4 bits/sample; mono or stereo |
+| Video processing | Stream-copy only; no video decoding or re-encoding |
+| Audio processing | ADX frames are copied as compressed data; no audio decoding or re-encoding |
+| Output streams | One video stream (`@SFV`) and one ADX audio stream (`@SFA`) |
+| Seek metadata | MPEG-1 I-picture and H.264 IDR access-unit entries in `VIDEO_SEEKINFO` |
+| Encryption | Optional CRI-compatible packet encryption using a shared key |
+| Decryption | Standalone `usmdec` command and `usm.DecryptFile` API |
+| Memory use | Media payloads are file-backed and copied with bounded-size buffers |
+
+## Requirements
+
+- Go 1.22 or newer.
+- `ffmpeg` and `ffprobe` available in `PATH`.
+- For H.264 input, an FFmpeg build containing the `h264_mp4toannexb` and `h264_metadata` bitstream filters.
+
+The ADX parser, USM chunk writer, CRI `@UTF` serializer, metadata generation, packet indexing, interleaving, and packet encryption/decryption are implemented in Go using the standard library.
 
 ## Build
+
+Build both command-line programs from the repository root:
 
 ```sh
 go build -o usmmux ./cmd/usmmux
 go build -o usmdec ./cmd/usmdec
 ```
 
-Requirements: Go 1.22+ and `ffmpeg`/`ffprobe` available in `PATH`. H.264 input additionally requires FFmpeg builds that include the `h264_mp4toannexb` and `h264_metadata` bitstream filters.
-
 ## Usage
+
+### Mux video and ADX audio
 
 ```sh
 ./usmmux -video input.mp4 -audio input.adx -o output.usm
 ```
 
-Enable USM packet encryption by supplying a shared key. The key accepts decimal or `0x`-prefixed hexadecimal notation:
+The muxer selects the first video stream in the MP4. Its codec must be `mpeg1video` or `h264`. The audio input must be a supported ADX file.
+
+FFmpeg and FFprobe executable paths can be overridden with `-ffmpeg` and `-ffprobe`.
+
+### Write an encrypted USM
+
+Pass a shared key with `-key`. Decimal and `0x`-prefixed hexadecimal values are accepted:
 
 ```sh
 ./usmmux -video input.mp4 -audio input.adx -o output.usm -key 0x123456789ABCDEF0
 ```
 
-Omit `-key`, or pass `-key 0`, to write an unencrypted USM. Only the lower 56 bits participate in key derivation; the CLI warns when higher bits are set. Override executable paths with `-ffmpeg` and `-ffprobe`.
+A missing key or `-key 0` leaves the media payloads unencrypted. Only the lower 56 bits of the supplied 64-bit value participate in key derivation; the CLI warns when higher bits are set.
 
-Decrypt an encrypted USM with the same shared key:
+### Decrypt an encrypted USM
+
+Use the same shared key:
 
 ```sh
 ./usmdec -i encrypted.usm -o decrypted.usm -key 0x123456789ABCDEF0
 ```
 
-The decryptor is a separate command and does not invoke FFmpeg. It preserves chunk layout and writes to a temporary file before installing the completed output.
+`usmdec` does not invoke FFmpeg. It copies the USM structure and decrypts the supported video and ADX audio packet payloads in place in the output stream. HCA audio is detected and left untouched; its separate encryption scheme is not implemented here.
 
-## Current implementation
+## Muxer behavior
 
-- One video stream (`@SFV`), either MPEG-1 Video or H.264, and one ADX audio stream (`@SFA`).
-- CRID directory with global, video, and audio `CRIUSF_DIR_STREAM` records.
-- `VIDEO_HDRINFO` and `AUDIO_HDRINFO` stream-header tables.
-- MPEG-1 picture splitting with sequence, GOP, extension, and user-data prefix handling.
-- H.264 access-unit splitting using AUD NAL units inserted by FFmpeg; IDR NAL units are marked as random-access points.
-- A `VIDEO_SEEKINFO` index containing entries for MPEG-1 I-pictures or H.264 IDR access units.
-- A minimal Sofdec `TMPGEXS`/`IDCPREC` MPEG user-data compatibility record for MPEG-1 video.
-- ADX header carried as the first audio data packet, followed by untouched compressed ADX blocks.
-- ADX EOF termination: existing 18-byte EOF frames are preserved; inputs without one receive a generated terminator.
-- Audio/video chunks interleaved on a 3 kHz clock.
-- `0x800`-byte CRID header sector and `0x20`-byte media-chunk alignment.
-- Optional CRI-compatible packet encryption using a shared 64-bit key (the lower 56 bits are effective).
-- A standalone USM decryptor (`cmd/usmdec`) for the packet encryption scheme implemented by `usmbreak`.
-- Temporary-file output followed by rename, so a failed mux does not leave a partially written destination.
-- File-backed media handling: video is spooled to a temporary `.m1v` or `.264` file, ADX frames are read from the original `.adx`, and media chunks are copied to the output with bounded-size buffers.
-- Two-pass layout: the first pass scans picture/access-unit boundaries and calculates packet sizes/seek offsets; the second pass writes chunks directly to the output file.
+### Video extraction and packetization
 
-## Implementation details and compatibility findings
+The muxer probes the first video stream with FFprobe, then asks FFmpeg to stream-copy that stream into a temporary elementary-stream file. It does not decode or re-encode the video.
 
-### MPEG-1 video
+- **MPEG-1 Video:** FFmpeg writes an MPEG-1 elementary stream. The Go scanner identifies `picture_start_code` boundaries and records each picture's byte offset, size, and I-picture flag.
+- **H.264/AVC:** FFmpeg applies `h264_mp4toannexb,h264_metadata=aud=insert` while stream-copying. This converts MP4's length-prefixed AVC NAL units to Annex B start-code framing and inserts access-unit delimiters (AUDs). The Go scanner uses those AUD NAL units to split the stream into access units and marks an access unit as a random-access point when it contains an IDR NAL unit (NAL type 5).
 
-The MPEG-1 scanner recognizes picture start codes and tracks relevant prefixes:
+The H.264 scanner does not parse slice headers or decode pictures. It depends on the AUDs inserted during extraction. Leading parameter sets and other bytes before the first AUD are retained with the first access unit.
+
+For MPEG-1, the scanner tracks these start codes when assigning prefix data to picture packets:
 
 - `0xB2`: user data
 - `0xB3`: sequence header
 - `0xB5`: extension
 - `0xB8`: GOP header
 
-When a prefix occurs between pictures, it is associated with the next picture packet rather than being detached from the following picture. This preserves the ordering and association of MPEG headers and metadata when splitting the elementary stream into USM video chunks.
+Prefix data found between pictures is kept with the following picture rather than emitted as a separate packet. Existing user-data bytes are preserved as part of the elementary stream; the muxer does not inject an additional Sofdec compatibility user-data record.
 
-The muxer also emits a compact Sofdec `TMPGEXS`/`IDCPREC` user-data record. This is a targeted compatibility measure, not a general MPEG bitstream patcher or codec conversion.
+Only packet descriptors are retained in memory. The compressed elementary stream remains in a temporary file and each packet is read from that file when written to the USM.
 
-### H.264 video
+### Frame rates and timestamps
 
-The H.264 path accepts an H.264 video stream in the input MP4 and asks FFmpeg to stream-copy it through these bitstream filters:
+The muxer treats video as constant-frame-rate. It prefers FFprobe's `avg_frame_rate`, falling back to `r_frame_rate` when the average is unavailable. When both values are present, a mismatch is rejected as unsupported variable-frame-rate input.
 
-```text
-h264_mp4toannexb,h264_metadata=aud=insert
-```
+USM video timestamps are generated from picture/access-unit order and the probed frame-rate rational on a 3 kHz clock. Source packet PTS/DTS values are not preserved. Consequently, streams with picture reordering—especially streams containing B-pictures—need validation against the target playback software.
 
-`h264_mp4toannexb` converts MP4's length-prefixed AVC NAL units to Annex B start-code framing. `h264_metadata=aud=insert` inserts an Access Unit Delimiter (AUD) NAL for each access unit. The Go scanner uses those delimiters to identify the byte range for each `@SFV` data packet; it does not parse H.264 slice headers or decode pictures.
+The video chunk frame-rate field is derived from the frame rate. `VIDEO_HDRINFO` stores MPEG-1 frame rate as a numerator over 1000; for H.264 it retains the probed numerator and denominator (for example, `30000/1001`).
 
-An access unit is marked as a keyframe when it contains an IDR NAL unit (NAL unit type 5). Those access units are included in `VIDEO_SEEKINFO`.
+### ADX input and packetization
 
-The H.264 `VIDEO_HDRINFO` uses `mpeg_codec = 5`. Its `framerate_n` and `framerate_d` retain the probed source rational (for example, `30000/1001`) rather than normalizing it to a denominator of 1000. The current compatibility value for `mpeg_dcprec` is 11, based on observed CRI-generated H.264 USMs; this field is not part of H.264 decoding itself and should be checked against additional target files/runtimes.
+The muxer accepts ordinary, unencrypted ADX version 3 with flags set to zero. The supported format has:
 
-The scanner expects the AUDs inserted by FFmpeg. It retains leading parameter sets and other bytes with the first access unit, and stores only packet offsets, sizes, and IDR flags in memory.
+- ADX encoding type 3.
+- 18-byte blocks with 4 bits per sample.
+- One or two channels.
+- A positive sample rate and declared sample count.
 
-### CRI @UTF and seek metadata
+The parser reads and retains the ADX header, but leaves the compressed sample payload on disk. It checks that the file contains enough complete channel-block groups for the declared sample count. ADX frames are grouped into packets at boundaries approximating 1/30-second intervals; their timestamps are calculated from the number of samples and the sample rate.
 
-`@UTF` unique-column values must be serialized in **row-major order**: each row contains its unique values in column order. Shared-column descriptors and values are serialized separately.
+The ADX header is written as the first `@SFA` stream-data packet. The separate `AUDIO_HDRINFO` metadata page identifies the audio codec as ADX (`audio_codec = 2`). The compressed ADX frames themselves are copied without decoding or recompression.
 
-Seek metadata requires particular care. `VIDEO_SEEKINFO` entries contain different absolute `ofs_byte` values, so the metadata sizing pass uses distinct placeholder offsets before packing the `@UTF` table. The actual offsets are patched after the final media layout is calculated.
+After the declared sample payload, the input may contain either no trailing bytes or one 18-byte EOF frame. If absent, the muxer generates the expected terminator. If present, it checks the four-byte EOF marker and preserves the original frame. Other trailing-data layouts are rejected. The EOF packet timestamp is calculated from the declared total sample count.
 
-Using identical placeholders can cause the serializer to classify `ofs_byte` as a shared value instead of a per-row value, resulting in an incorrect table layout.
+### USM layout and metadata
 
-The metadata layout includes the type-3 `@SFV` metadata chunk and its metadata-end section. The corresponding video header metadata size accounts for the packed metadata chunk.
+The muxer writes:
 
-### ADX termination
+- A `0x800`-byte CRID directory sector containing global, video, and audio `CRIUSF_DIR_STREAM` records.
+- `VIDEO_HDRINFO` and `AUDIO_HDRINFO` stream-header tables.
+- A `VIDEO_SEEKINFO` metadata table when at least one random-access picture/access unit is found.
+- Video (`@SFV`) and audio (`@SFA`) data chunks interleaved on the USM 3 kHz clock.
+- Section-end chunks for the generated streams.
 
-ADX input validation checks that the available payload can contain all frames required by the declared sample count.
+Video and audio packets are interleaved in timestamp order. When timestamps are equal, video is written before audio.
 
-After the sample payload, the reader accepts either:
+Media chunks are aligned to `0x20` bytes. Seek entries point to the byte offset of each MPEG-1 I-picture or H.264 IDR access unit in the final USM file. The seek metadata is sized before final offsets are known, then rebuilt with the calculated offsets; distinct placeholder values keep `ofs_byte` as a per-row `@UTF` field during the sizing pass.
 
-- No additional data, in which case an 18-byte EOF frame is generated.
-- An existing 18-byte EOF frame, which is preserved after checking its marker.
+The `@UTF` writer serializes per-row unique-column values in row-major order. Shared-column descriptors and values are serialized separately.
 
-Other trailing data is rejected rather than silently copied or discarded.
+Current observed header values include:
 
-The EOF frame is emitted as a final `@SFA` chunk with a timestamp calculated from the total audio sample count and sample rate.
+- `fmtver = 0` in the CRID directory records.
+- `mpeg_codec = 1` for MPEG-1 Video and `mpeg_codec = 5` for H.264.
+- `mpeg_dcprec = 8` for MPEG-1 Video and `mpeg_dcprec = 11` for H.264. The H.264 value is an observed compatibility value, not a requirement of the H.264 codec.
+- `num_channels` is stored as an 8-bit field in `AUDIO_HDRINFO`.
 
-### Stream and directory metadata
+The CRID directory buffer and bitrate fields are estimates. The current directory metadata uses signed 32-bit size fields, so output is limited to less than 2 GiB.
 
-The current metadata layout includes the following compatibility details:
+### File and memory handling
 
-- `fmtver = 0` in the global, video, and audio CRID directory records.
-- `mpeg_codec = 1` for MPEG-1 and `mpeg_codec = 5` for H.264 in `VIDEO_HDRINFO`.
-- `mpeg_dcprec = 8` for MPEG-1 and `mpeg_dcprec = 11` for H.264 in `VIDEO_HDRINFO`.
-- MPEG-1 frame rate is represented with a denominator of 1000; H.264 retains the probed rational numerator and denominator.
-- `num_channels` is encoded as an 8-bit field in `AUDIO_HDRINFO`.
+The muxer uses a two-pass layout/write process. It first scans the elementary video stream and builds packet descriptors, parses ADX packet ranges, and calculates chunk sizes and seek offsets. It then writes the CRID header, stream headers, metadata, and interleaved media to a temporary output file.
 
-These layouts are based on observations from existing USM files and interoperability testing. In particular, the H.264 `mpeg_dcprec` value should be treated as an observed compatibility value, not a general codec requirement.
+Video is spooled to a temporary `.m1v` or `.264` file. ADX packet data is read directly from the original ADX file. The muxer does not retain complete compressed media tracks or construct every media chunk in memory; file-backed packet data is copied with bounded-size buffers.
 
-### USM packet encryption
+The completed output is synced and closed before it is renamed into place. A failed mux therefore does not install a partially written destination file.
 
-The muxer can optionally encrypt media payloads using the packet transform implemented by `usmbreak`. Encryption is enabled by setting a non-zero `Config.EncryptionKey`; zero leaves the output unencrypted:
+## Packet encryption and decryption
 
-```go
-cfg := usm.Config{
-    EncryptionKey: 0x123456789ABCDEF0,
-}
-```
+This project implements the CRI USM packet transform used by `usmbreak`. It is a format-compatibility mechanism, **not modern cryptography** and must not be relied on to protect confidential media.
 
-Only the lower 56 bits of the supplied `uint64` participate in key derivation. Separate 64-byte video and 32-byte audio keys are derived from that shared key.
+A non-zero shared key derives separate 64-byte video and 32-byte audio keys. Only the lower 56 bits of the supplied key are used.
 
-The implementation follows the observed packet rules:
+### Encryption when muxing
 
-- `@SFV` video payloads shorter than `0x240` bytes are left unchanged. Eligible packets retain their first `0x40` payload bytes, and the remaining bytes use the rolling XOR transform. The rolling state is reset from the derived video key for each packet.
-- `@SFA` audio stream-data payloads shorter than `0x141` bytes are left unchanged. Eligible packets retain their first `0x140` payload bytes; the remainder is XORed against the repeating 32-byte audio key.
-- `@SFA` `AUDIO_HDRINFO` header chunks are left unchanged, matching `usmbreak`. CRID, metadata, chunk headers, padding, and section-end chunks are also left unchanged.
+When encryption is enabled, the muxer applies the transform while writing eligible media chunks:
 
-Encryption is performed while writing file-backed media, using bounded buffers rather than loading a complete video frame or audio packet into memory. The transform does not change packet sizes or offsets. This is the CRI USM compatibility transform, not modern cryptographic protection; it should not be treated as a secure way to protect confidential media.
+- `@SFV` video payloads shorter than `0x240` bytes are copied unchanged. For eligible packets, the first `0x40` payload bytes remain clear and the remainder uses the rolling XOR transform. The rolling state is reset from the derived video key for each packet.
+- `@SFA` ADX stream-data payloads shorter than `0x141` bytes are copied unchanged. For eligible packets, the first `0x140` payload bytes remain clear and the rest is XORed with the repeating 32-byte audio key.
+- `AUDIO_HDRINFO`, chunk headers, padding, metadata, CRID data, and section-end chunks are not encrypted.
 
-The CLI exposes the same setting through `-key`. It accepts decimal or `0x`-prefixed hexadecimal input; zero disables encryption. The CLI warns if bits above the effective lower 56 are set.
+Encryption does not change packet sizes or calculated seek offsets. The muxer currently emits ADX audio, not HCA audio.
 
-### USM packet decryption
+### Decrypting an existing USM
 
-The standalone `usmdec` command decrypts existing USM files without demuxing or decoding their media:
+The decryptor processes an existing USM chunk by chunk. It decrypts eligible `@SFV` and `@ALP` video payloads and ADX `@SFA` stream-data payloads. It preserves chunk headers, header extensions, padding, metadata, section markers, and other non-media chunks.
 
-```sh
-./usmdec -i encrypted.usm -o decrypted.usm -key 0x123456789ABCDEF0
-```
+The decryptor inspects `AUDIO_HDRINFO` to identify HCA (`audio_codec = 4`). HCA audio payloads are copied unchanged because HCA uses a separate encryption scheme. The audio header itself is never transformed.
+
+Video decryption processes the packet tail first to recover the rolling state and lookahead needed for the middle portion, then writes the plaintext in its original byte order. Audio decryption preserves its clear prefix and applies the repeating audio key to the remaining bytes. Both paths use bounded 64 KiB buffers rather than loading complete media packets into memory. The small `AUDIO_HDRINFO` table is read for HCA detection, with a 16 MiB size limit.
+
+The decryptor validates chunk boundaries and rejects truncated or malformed chunk layouts. It writes to a temporary file in the destination directory, syncs and closes that file, then renames it into place only after the full input has been processed. A failed decryption does not replace an existing destination file with partial output.
 
 The package API is:
 
@@ -163,36 +181,42 @@ if err := usm.DecryptFile(inputPath, outputPath, key); err != nil {
 }
 ```
 
-The decryptor ports the packet transforms from `usmbreak`:
+## Go package API
 
-- The shared key is reduced to its effective lower 56 bits and used to derive separate 64-byte video and 32-byte audio keys.
-- `@SFV` and `@ALP` stream/header payloads shorter than `0x240` bytes are copied unchanged. For eligible packets, the first `0x40` bytes are clear. Decryption processes the tail beginning at payload offset `0x140` first, then uses its first `0x100` decrypted bytes to recover the middle block at `0x40..0x13f`. The rolling state is reset for each packet.
-- `@SFA` audio stream payloads shorter than `0x141` bytes are copied unchanged. Eligible ADX packets retain their first `0x140` bytes; the remainder is XORed with the repeating 32-byte audio key.
-- `AUDIO_HDRINFO` is inspected for `audio_codec = 4`. HCA audio payloads are left untouched because HCA uses a separate encryption scheme. The audio header itself is never modified.
-- CRID, other metadata, section-end chunks, chunk headers, header extensions, and padding are copied unchanged.
+The muxer is also exposed as a package function:
 
-Media payloads are processed with bounded 64 KiB buffers. Video decryption makes an initial pass over each packet's tail to recover the rolling state and required lookahead, then writes the decrypted packet in original byte order. The decryptor does not load complete video packets or audio packets into memory; only the small `AUDIO_HDRINFO` table is read for HCA detection (with a 16 MiB safety limit).
+```go
+stats, err := usm.MuxFiles(videoPath, audioPath, outputPath, usm.Config{
+    FFmpeg:        "ffmpeg",
+    FFprobe:       "ffprobe",
+    EncryptionKey: 0x123456789ABCDEF0, // omit or use 0 for no encryption
+})
+if err != nil {
+    return err
+}
+_ = stats
+```
 
-The output is written to a temporary file in the destination directory, synced, and renamed into place only after every chunk has been validated and processed. A malformed or truncated chunk therefore does not leave a partial destination file. The transform is a CRI compatibility mechanism, not modern cryptographic protection.
+`MuxFiles` returns a `Stats` value containing the output size, video dimensions, frame rate, video frame count and byte count, and audio sample rate, channel count, sample count, and byte count.
 
 ## Limitations
 
-- Video input must be an MP4 whose first video stream probes as `mpeg1video` or `h264`; MPEG-2, MPEG-4 Visual, VP9, and other codecs are rejected.
-- H.264 extraction requires FFmpeg's `h264_mp4toannexb` and `h264_metadata` bitstream filters. The access-unit scanner relies on AUD NAL units inserted during extraction.
-- ADX input must be ordinary, unencrypted type 3 with 18-byte blocks and 4 bits/sample. Only mono and stereo are supported.
-- The muxer does not generate alpha streams, subtitles, HCA audio, additional audio tracks, or alternate codec layouts. Its encryption path covers the supported MPEG-1/H.264 video and ADX audio streams. The decryptor recognizes HCA audio and leaves it untouched, matching `usmbreak`; it does not decrypt HCA's separate encryption scheme.
-- Video is treated as constant-frame-rate. The current VFR check compares FFprobe's average and nominal frame rates; unusual but valid stream time bases may need special handling.
-- Video packet timestamps are generated from access-unit/picture order and the probed frame rate; source packet PTS/DTS values are not preserved. MPEG-1 streams with complex B-picture/reordering behavior and H.264 streams with B-pictures/reordering need validation against target playback software.
-- H.264 access-unit boundaries are identified through AUD NAL units rather than parsing slice headers. Streams or FFmpeg builds that do not produce the expected AUD-delimited Annex B output are unsupported by this scanner.
-- Directory buffer and bitrate values are estimates.
-- The current CRID metadata uses signed 32-bit size fields, so output is limited to less than 2 GiB.
-- ADX EOF handling currently recognizes the expected 18-byte terminator using its four-byte marker. Other trailing-data layouts are unsupported.
-- The muxer retains packet descriptors (picture/access-unit offsets, sizes, keyframe flags, and ADX packet ranges) plus small metadata tables in memory. It does **not** retain the compressed video/audio payloads or complete generated media chunks. Memory therefore scales with packet count and metadata, not total media byte size; the video spool and final USM consume disk space instead.
-- Video extraction currently requires temporary disk space approximately equal to the extracted video elementary stream, in addition to the final USM output.
+- The muxer accepts one video stream and one ADX audio stream. It does not generate additional audio tracks, alpha streams, subtitles, or HCA audio.
+- The first video stream must be MPEG-1 Video or H.264/AVC. MPEG-2, MPEG-4 Visual, VP9, HEVC, and other codecs are not accepted by the current input path.
+- H.264 extraction requires FFmpeg's `h264_mp4toannexb` and `h264_metadata` bitstream filters. The scanner depends on the resulting AUD-delimited Annex B stream and does not parse H.264 slice headers.
+- The muxer requires constant-frame-rate video. Its current average-versus-nominal frame-rate check may reject unusual streams or fail to characterize every valid timing pattern.
+- Video timestamps are regenerated from frame/access-unit order and the probed frame rate. Original PTS/DTS values and decode-order timing are not preserved. MPEG-1 and H.264 streams with B-pictures or other reordering behavior require target-player testing.
+- ADX must be standard, unencrypted version 3 with flags set to zero, 18-byte blocks, 4 bits/sample, and one or two channels. Encrypted ADX, alternate ADX versions, loop metadata, and other ADX layouts are not supported by the muxer.
+- ADX trailing data must be absent or consist of the expected 18-byte EOF frame. Other trailing-data formats are rejected.
+- HCA is not supported as muxer input. The decryptor only recognizes HCA audio and leaves its payload untouched; it does not implement HCA decryption.
+- The decryptor supports the packet transform described above. It is not a general-purpose USM repair tool and does not decrypt other CRI encryption schemes.
+- Directory buffer and bitrate metadata are estimates.
+- Output is limited to less than 2 GiB by the current signed 32-bit CRID size fields.
+- Memory use grows with the number of video pictures/access units, ADX packets, and metadata entries because their descriptors are retained. Compressed media payloads are file-backed instead of being held in memory. Video extraction also requires temporary disk space approximately equal to the extracted elementary stream, in addition to the final USM output.
 
 ## Validation
 
-Run the Go unit tests and static checks:
+Run the Go tests and static checks:
 
 ```sh
 go test ./...
@@ -201,21 +225,21 @@ go vet ./...
 go build ./...
 ```
 
-Run the synthetic end-to-end test (requires FFmpeg with MPEG-1 and ADX encoders):
+Run the synthetic integration test (requires FFmpeg with MPEG-1 and ADX encoders):
 
 ```sh
 ./scripts/integration-test.sh
 ```
 
-The current integration test creates an MPEG-1-in-MP4 input and an ADX input, muxes them, checks that FFprobe recognizes both tracks, then compares decoded video pixels and audio PCM from the original inputs and resulting USM. It validates FFmpeg-demuxer interoperability for that test case; it does **not** establish compatibility with every CRIWARE runtime or game, and it does not by itself validate the H.264 path.
+The integration test exercises an MPEG-1-in-MP4 plus ADX muxing path and checks FFmpeg demuxer interoperability by comparing decoded video and audio output. It does not establish compatibility with every CRIWARE runtime or game, and it does not validate the H.264 path end to end.
 
-The H.264 access-unit scanner has synthetic unit tests for AUD-based splitting, IDR detection, multiple slices within an access unit, and an AUD start code crossing the scanner buffer boundary. An H.264 end-to-end test and target-runtime playback test should be added before treating H.264 interoperability as established.
+The H.264 scanner has unit tests for AUD-based splitting, IDR detection, multiple slices in one access unit, and an AUD start code crossing the scanner's buffer boundary. H.264 end-to-end muxing and target-runtime playback should be validated separately.
 
-A generated MPEG-1 USM has also been confirmed to play its video in a target game. This is an initial real-runtime compatibility result for the MPEG-1 path, not a guarantee that every game will accept the same metadata, timestamps, or codec layout. H.264 playback and audio playback should be validated separately.
+A generated MPEG-1 USM has been confirmed to play video in one target game. This is an initial compatibility result for that MPEG-1 test case, not a guarantee for other games, metadata combinations, timestamps, or audio playback.
 
-## Format references
+## References
 
 - [FFmpeg USM demuxer](https://ffmpeg.org/doxygen/trunk/usmdec_8c_source.html)
-- [WannaCRI](https://github.com/donmai-me/WannaCRI) (USM writer and CRI `@UTF` implementation)
+- [WannaCRI](https://github.com/donmai-me/WannaCRI) — USM writer and CRI `@UTF` implementation
 - [VGMstream CRI UTF parser](https://github.com/vgmstream/vgmstream/blob/master/src/util/cri_utf.c)
-- [USM chunk/UTF reverse-engineering notes](https://manalogues.com/posts/2024/02/28)
+- [USM chunk and UTF reverse-engineering notes](https://manalogues.com/posts/2024/02/28)
