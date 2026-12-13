@@ -1,13 +1,13 @@
 # usm-muxer
 
-An experimental Go muxer for **MPEG-1 Video + CRI ADX** USM files.
+An experimental Go muxer for **MPEG-1 Video or H.264 + CRI ADX** USM files.
 
 It accepts:
 
-- An MP4 whose first video stream is MPEG-1 Video (`mpeg1video`).
+- An MP4 whose first video stream is MPEG-1 Video (`mpeg1video`) or H.264/AVC (`h264`).
 - A standard, unencrypted ADX type-3 audio file (18-byte blocks, 4 bits/sample, mono or stereo).
 
-It does not decode or re-encode either media stream. FFmpeg/FFprobe are used only to inspect the MP4 and stream-copy its MPEG-1 video into a temporary elementary-stream file. ADX parsing, CRI `@UTF` serialization, USM chunk creation, metadata, seek records, and interleaving are implemented in Go using the standard library.
+It does not decode or re-encode either media stream. FFmpeg/FFprobe are used to inspect the MP4 and stream-copy its video into a temporary elementary-stream file. For H.264, FFmpeg bitstream filters convert MP4's length-prefixed AVC samples to Annex B and insert access-unit delimiters (AUDs); this changes the bitstream representation but does not re-encode the video. ADX parsing, CRI `@UTF` serialization, USM chunk creation, metadata, seek records, and interleaving are implemented in Go using the standard library.
 
 ## Build
 
@@ -15,7 +15,7 @@ It does not decode or re-encode either media stream. FFmpeg/FFprobe are used onl
 go build -o usmmux ./cmd/usmmux
 ```
 
-Requirements: Go 1.22+ and `ffmpeg`/`ffprobe` available in `PATH`.
+Requirements: Go 1.22+ and `ffmpeg`/`ffprobe` available in `PATH`. H.264 input additionally requires FFmpeg builds that include the `h264_mp4toannexb` and `h264_metadata` bitstream filters.
 
 ## Usage
 
@@ -27,19 +27,20 @@ Override executable paths with `-ffmpeg` and `-ffprobe`.
 
 ## Current implementation
 
-- One MPEG-1 video stream (`@SFV`) and one ADX audio stream (`@SFA`).
+- One video stream (`@SFV`), either MPEG-1 Video or H.264, and one ADX audio stream (`@SFA`).
 - CRID directory with global, video, and audio `CRIUSF_DIR_STREAM` records.
 - `VIDEO_HDRINFO` and `AUDIO_HDRINFO` stream-header tables.
 - MPEG-1 picture splitting with sequence, GOP, extension, and user-data prefix handling.
-- A `VIDEO_SEEKINFO` index containing entries for I-pictures.
-- A minimal Sofdec `TMPGEXS`/`IDCPREC` MPEG user-data compatibility record.
+- H.264 access-unit splitting using AUD NAL units inserted by FFmpeg; IDR NAL units are marked as random-access points.
+- A `VIDEO_SEEKINFO` index containing entries for MPEG-1 I-pictures or H.264 IDR access units.
+- A minimal Sofdec `TMPGEXS`/`IDCPREC` MPEG user-data compatibility record for MPEG-1 video.
 - ADX header carried as the first audio data packet, followed by untouched compressed ADX blocks.
 - ADX EOF termination: existing 18-byte EOF frames are preserved; inputs without one receive a generated terminator.
 - Audio/video chunks interleaved on a 3 kHz clock.
 - `0x800`-byte CRID header sector and `0x20`-byte media-chunk alignment.
 - Temporary-file output followed by rename, so a failed mux does not leave a partially written destination.
-- File-backed media handling: MPEG-1 is spooled to a temporary `.m1v` file, ADX frames are read from the original `.adx`, and media chunks are copied to the output with bounded-size buffers.
-- Two-pass layout: the first pass scans picture boundaries and calculates packet sizes/seek offsets; the second pass writes chunks directly to the output file.
+- File-backed media handling: video is spooled to a temporary `.m1v` or `.264` file, ADX frames are read from the original `.adx`, and media chunks are copied to the output with bounded-size buffers.
+- Two-pass layout: the first pass scans picture/access-unit boundaries and calculates packet sizes/seek offsets; the second pass writes chunks directly to the output file.
 
 ## Implementation details and compatibility findings
 
@@ -55,6 +56,22 @@ The MPEG-1 scanner recognizes picture start codes and tracks relevant prefixes:
 When a prefix occurs between pictures, it is associated with the next picture packet rather than being detached from the following picture. This preserves the ordering and association of MPEG headers and metadata when splitting the elementary stream into USM video chunks.
 
 The muxer also emits a compact Sofdec `TMPGEXS`/`IDCPREC` user-data record. This is a targeted compatibility measure, not a general MPEG bitstream patcher or codec conversion.
+
+### H.264 video
+
+The H.264 path accepts an H.264 video stream in the input MP4 and asks FFmpeg to stream-copy it through these bitstream filters:
+
+```text
+h264_mp4toannexb,h264_metadata=aud=insert
+```
+
+`h264_mp4toannexb` converts MP4's length-prefixed AVC NAL units to Annex B start-code framing. `h264_metadata=aud=insert` inserts an Access Unit Delimiter (AUD) NAL for each access unit. The Go scanner uses those delimiters to identify the byte range for each `@SFV` data packet; it does not parse H.264 slice headers or decode pictures.
+
+An access unit is marked as a keyframe when it contains an IDR NAL unit (NAL unit type 5). Those access units are included in `VIDEO_SEEKINFO`.
+
+The H.264 `VIDEO_HDRINFO` uses `mpeg_codec = 5`. Its `framerate_n` and `framerate_d` retain the probed source rational (for example, `30000/1001`) rather than normalizing it to a denominator of 1000. The current compatibility value for `mpeg_dcprec` is 11, based on observed CRI-generated H.264 USMs; this field is not part of H.264 decoding itself and should be checked against additional target files/runtimes.
+
+The scanner expects the AUDs inserted by FFmpeg. It retains leading parameter sets and other bytes with the first access unit, and stores only packet offsets, sizes, and IDR flags in memory.
 
 ### CRI @UTF and seek metadata
 
@@ -84,23 +101,27 @@ The EOF frame is emitted as a final `@SFA` chunk with a timestamp calculated fro
 The current metadata layout includes the following compatibility details:
 
 - `fmtver = 0` in the global, video, and audio CRID directory records.
-- `mpeg_codec = 1` and `mpeg_dcprec = 8` in `VIDEO_HDRINFO`.
+- `mpeg_codec = 1` for MPEG-1 and `mpeg_codec = 5` for H.264 in `VIDEO_HDRINFO`.
+- `mpeg_dcprec = 8` for MPEG-1 and `mpeg_dcprec = 11` for H.264 in `VIDEO_HDRINFO`.
+- MPEG-1 frame rate is represented with a denominator of 1000; H.264 retains the probed rational numerator and denominator.
 - `num_channels` is encoded as an 8-bit field in `AUDIO_HDRINFO`.
 
-These layouts are based on observations from existing USM files and interoperability testing.
+These layouts are based on observations from existing USM files and interoperability testing. In particular, the H.264 `mpeg_dcprec` value should be treated as an observed compatibility value, not a general codec requirement.
 
 ## Limitations
 
-- Video input must probe as `mpeg1video`; MPEG-2, MPEG-4 Visual, H.264, etc. are rejected.
+- Video input must be an MP4 whose first video stream probes as `mpeg1video` or `h264`; MPEG-2, MPEG-4 Visual, VP9, and other codecs are rejected.
+- H.264 extraction requires FFmpeg's `h264_mp4toannexb` and `h264_metadata` bitstream filters. The access-unit scanner relies on AUD NAL units inserted during extraction.
 - ADX input must be ordinary, unencrypted type 3 with 18-byte blocks and 4 bits/sample. Only mono and stereo are supported.
 - No USM encryption, alpha, subtitles, HCA, additional tracks, or alternate codec layouts.
 - Video is treated as constant-frame-rate. The current VFR check compares FFprobe's average and nominal frame rates; unusual but valid stream time bases may need special handling.
-- Elementary-stream pictures are assigned timestamps from picture order. MPEG-1 streams with complex B-picture/reordering behavior need validation against target playback software.
+- Video packet timestamps are generated from access-unit/picture order and the probed frame rate; source packet PTS/DTS values are not preserved. MPEG-1 streams with complex B-picture/reordering behavior and H.264 streams with B-pictures/reordering need validation against target playback software.
+- H.264 access-unit boundaries are identified through AUD NAL units rather than parsing slice headers. Streams or FFmpeg builds that do not produce the expected AUD-delimited Annex B output are unsupported by this scanner.
 - Directory buffer and bitrate values are estimates.
 - The current CRID metadata uses signed 32-bit size fields, so output is limited to less than 2 GiB.
 - ADX EOF handling currently recognizes the expected 18-byte terminator using its four-byte marker. Other trailing-data layouts are unsupported.
-- The muxer retains packet descriptors (picture offsets, sizes, keyframe flags, and ADX packet ranges) plus small metadata tables in memory. It does **not** retain the compressed video/audio payloads or complete generated media chunks. Memory therefore scales with packet count and metadata, not total media byte size; the MPEG-1 spool and final USM consume disk space instead.
-- MPEG-1 extraction currently requires temporary disk space approximately equal to the extracted video elementary stream, in addition to the final USM output.
+- The muxer retains packet descriptors (picture/access-unit offsets, sizes, keyframe flags, and ADX packet ranges) plus small metadata tables in memory. It does **not** retain the compressed video/audio payloads or complete generated media chunks. Memory therefore scales with packet count and metadata, not total media byte size; the video spool and final USM consume disk space instead.
+- Video extraction currently requires temporary disk space approximately equal to the extracted video elementary stream, in addition to the final USM output.
 
 ## Validation
 
@@ -110,11 +131,11 @@ Run the synthetic end-to-end test (requires FFmpeg with MPEG-1 and ADX encoders)
 ./scripts/integration-test.sh
 ```
 
-The test creates an MPEG-1-in-MP4 input and an ADX input, muxes them, checks that FFprobe recognizes both tracks, then compares decoded video pixels and audio PCM from the original inputs and resulting USM.
+The current integration test creates an MPEG-1-in-MP4 input and an ADX input, muxes them, checks that FFprobe recognizes both tracks, then compares decoded video pixels and audio PCM from the original inputs and resulting USM. It validates FFmpeg-demuxer interoperability for that test case; it does **not** establish compatibility with every CRIWARE runtime or game, and it does not by itself validate the H.264 path.
 
-This validates FFmpeg-demuxer interoperability for that test case; it does **not** establish compatibility with every CRIWARE runtime or game.
+The H.264 access-unit scanner has synthetic unit tests for AUD-based splitting, IDR detection, multiple slices within an access unit, and an AUD start code crossing the scanner buffer boundary. An H.264 end-to-end test and target-runtime playback test should be added before treating H.264 interoperability as established.
 
-A generated USM has also been confirmed to play its video in a target game. This is an initial real-runtime compatibility result, not a guarantee that every game will accept the same metadata, timestamps, or codec layout. Audio playback and broader runtime compatibility should be validated separately.
+A generated MPEG-1 USM has also been confirmed to play its video in a target game. This is an initial real-runtime compatibility result for the MPEG-1 path, not a guarantee that every game will accept the same metadata, timestamps, or codec layout. H.264 playback and audio playback should be validated separately.
 
 ## Format references
 
