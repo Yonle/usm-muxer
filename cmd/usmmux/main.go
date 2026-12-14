@@ -11,7 +11,7 @@ import (
 
 func main() {
 	var (
-		videoPath     = flag.String("video", "", "input MP4 containing MPEG-1 Video or H.264")
+		videoPath     = flag.String("video", "", "input MP4 or WebM containing MPEG-1 Video, H.264/AVC, or VP9")
 		audioPath     = flag.String("audio", "", "input ADX audio file")
 		outputPath    = flag.String("o", "output.usm", "output USM path")
 		ffmpegPath    = flag.String("ffmpeg", "ffmpeg", "FFmpeg executable")

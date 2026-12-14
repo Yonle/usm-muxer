@@ -214,6 +214,14 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		framerateNumerator = int32(video.Rate.Num)
 		framerateDenominator = int32(video.Rate.Den)
 	}
+	metadataCount := boolInt32(keyframeCount > 0)
+	videoMetadataSize := int32(len(seekMetadataTemplate))
+	if video.Codec == videoCodecVP9 {
+		// WannaCRI's VP9 VIDEO_HDRINFO stores the number of seek records in
+		// metadata_size (rather than the packed chunk byte length).
+		metadataCount = 1
+		videoMetadataSize = int32(keyframeCount)
+	}
 	videoHeaderPage := page("VIDEO_HDRINFO",
 		i32("width", int32(video.Width)),
 		i32("height", int32(video.Height)),
@@ -228,8 +236,8 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 		i32("total_frames", int32(len(video.Frames))),
 		i32("framerate_n", framerateNumerator),
 		i32("framerate_d", framerateDenominator),
-		i32("metadata_count", boolInt32(keyframeCount > 0)),
-		i32("metadata_size", int32(len(seekMetadataTemplate))),
+		i32("metadata_count", metadataCount),
+		i32("metadata_size", videoMetadataSize),
 		i32("ixsize", int32(maxVideoChunk-8)),
 		i32("pre_padding", 0),
 		i32("max_picture_size", 0),
@@ -346,7 +354,7 @@ func MuxFiles(videoPath, audioPath, outputPath string, cfg Config) (Stats, error
 
 	outputName := filepath.Base(outputPath)
 	videoFields := []utfField{
-		i32("fmtver", 0),
+		i32("fmtver", video.cridFormatVersion()),
 		str("filename", filepath.Base(videoPath)),
 		i32("filesize", int32(videoInfo.Size())),
 		i32("datasize", 0),

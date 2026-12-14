@@ -11,6 +11,7 @@ type videoCodec int8
 const (
 	videoCodecMPEG1 videoCodec = 1
 	videoCodecH264  videoCodec = 5
+	videoCodecVP9   videoCodec = 9
 )
 
 const (

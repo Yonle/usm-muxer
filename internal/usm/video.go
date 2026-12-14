@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -31,12 +33,29 @@ type videoInput struct {
 }
 
 func (v *videoInput) dcPrecision() int8 {
-	if v != nil && v.Codec == videoCodecH264 {
+	if v == nil {
+		return 8
+	}
+	switch v.Codec {
+	case videoCodecH264:
 		// Observed in CRI-generated H.264 USMs. This field is retained even
 		// though it is not used to decode H.264 itself.
 		return 11
+	case videoCodecVP9:
+		// WannaCRI-generated VP9 USMs use zero for mpeg_dcprec.
+		return 0
+	default:
+		return 8
 	}
-	return 8
+}
+
+// cridFormatVersion returns the video stream's CRID fmtver value. WannaCRI
+// uses 16777984 for VP9 streams and zero for MPEG-1/H.264 streams.
+func (v *videoInput) cridFormatVersion() int32 {
+	if v != nil && v.Codec == videoCodecVP9 {
+		return 16777984
+	}
+	return 0
 }
 
 func (v *videoInput) Close() error {
@@ -59,17 +78,29 @@ func (v *videoInput) Close() error {
 	return errors.Join(closeErr, removeErr)
 }
 
-type probeResult struct {
-	Streams []struct {
-		CodecName    string `json:"codec_name"`
-		Width        int    `json:"width"`
-		Height       int    `json:"height"`
-		AvgFrameRate string `json:"avg_frame_rate"`
-		RFrameRate   string `json:"r_frame_rate"`
-	} `json:"streams"`
+type videoProbeStream struct {
+	CodecName    string `json:"codec_name"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	AvgFrameRate string `json:"avg_frame_rate"`
+	RFrameRate   string `json:"r_frame_rate"`
 }
 
-func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInput, error) {
+type videoProbePacket struct {
+	Pos   string `json:"pos"`
+	Size  string `json:"size"`
+	Flags string `json:"flags"`
+}
+
+type probeResult struct {
+	Streams []videoProbeStream `json:"streams"`
+	Packets []videoProbePacket `json:"packets"`
+	Format  struct {
+		FormatName string `json:"format_name"`
+	} `json:"format"`
+}
+
+func readVideo(ctx context.Context, videoPath, ffmpeg, ffprobe string) (*videoInput, error) {
 	if ffmpeg == "" {
 		ffmpeg = "ffmpeg"
 	}
@@ -79,7 +110,7 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 	probeCmd := exec.CommandContext(ctx, ffprobe,
 		"-v", "error", "-select_streams", "v:0",
 		"-show_entries", "stream=codec_name,width,height,avg_frame_rate,r_frame_rate",
-		"-of", "json", mp4Path,
+		"-of", "json", videoPath,
 	)
 	probeOut, err := probeCmd.Output()
 	if err != nil {
@@ -90,7 +121,7 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		return nil, fmt.Errorf("parse ffprobe output: %w", err)
 	}
 	if len(probe.Streams) == 0 {
-		return nil, fmt.Errorf("MP4 has no video stream")
+		return nil, fmt.Errorf("input has no video stream")
 	}
 	stream := probe.Streams[0]
 	var codec videoCodec
@@ -99,33 +130,32 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		codec = videoCodecMPEG1
 	case "h264":
 		codec = videoCodecH264
+	case "vp9":
+		codec = videoCodecVP9
 	default:
-		return nil, fmt.Errorf("input video codec is %q; this muxer requires mpeg1video or h264", stream.CodecName)
+		return nil, fmt.Errorf("input video codec is %q; this muxer requires mpeg1video, h264, or vp9", stream.CodecName)
 	}
-	if stream.Width <= 0 || stream.Height <= 0 {
-		return nil, fmt.Errorf("invalid video dimensions %dx%d", stream.Width, stream.Height)
-	}
-	rateText := stream.AvgFrameRate
-	if rateText == "" || rateText == "0/0" {
-		rateText = stream.RFrameRate
-	}
-	rate, err := parseRational(rateText)
-	if err != nil {
-		return nil, fmt.Errorf("read video frame rate: %w", err)
-	}
+
+	// Reject a source whose average and nominal frame rates disagree when both
+	// are available. IVF itself commonly reports avg_frame_rate as 0/0.
 	if stream.AvgFrameRate != "" && stream.AvgFrameRate != "0/0" && stream.RFrameRate != "" && stream.RFrameRate != "0/0" {
-		rFrameRate, parseErr := parseRational(stream.RFrameRate)
-		if parseErr == nil && rate.Num*rFrameRate.Den != rFrameRate.Num*rate.Den {
+		avgFrameRate, avgErr := parseRational(stream.AvgFrameRate)
+		rFrameRate, rErr := parseRational(stream.RFrameRate)
+		if avgErr == nil && rErr == nil &&
+			avgFrameRate.Num*rFrameRate.Den != rFrameRate.Num*avgFrameRate.Den {
 			return nil, fmt.Errorf("variable-frame-rate video input is not supported (avg_frame_rate=%s, r_frame_rate=%s)", stream.AvgFrameRate, stream.RFrameRate)
 		}
 	}
 
-	// Spool the copied elementary stream to disk. This avoids buffering the
-	// complete video in cmd.Output() and lets the muxer seek to one access unit
-	// at a time during its output pass.
+	// Spool the copied elementary stream to disk. VP9 is kept in IVF form:
+	// CRI's VP9 @SFV packets carry the IVF file header (in the first packet)
+	// and the 12-byte IVF frame headers (in every packet).
 	spoolSuffix := "m1v"
-	if codec == videoCodecH264 {
+	switch codec {
+	case videoCodecH264:
 		spoolSuffix = "264"
+	case videoCodecVP9:
+		spoolSuffix = "ivf"
 	}
 	spool, err := os.CreateTemp("", "usmmux-video-*."+spoolSuffix)
 	if err != nil {
@@ -138,7 +168,7 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 	}
 
 	args := []string{
-		"-hide_banner", "-loglevel", "error", "-i", mp4Path,
+		"-hide_banner", "-loglevel", "error", "-i", videoPath,
 		"-map", "0:v:0", "-c:v", "copy", "-an", "-sn", "-dn",
 	}
 	switch codec {
@@ -152,6 +182,10 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 			"-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert",
 			"-f", "h264", "pipe:1",
 		)
+	case videoCodecVP9:
+		// The IVF muxer adds the file header and per-frame records expected by
+		// CRI's VP9 stream packets. No VP9 re-encoding is performed.
+		args = append(args, "-f", "ivf", "pipe:1")
 	default:
 		cleanup()
 		return nil, fmt.Errorf("unsupported internal video codec %d", codec)
@@ -193,10 +227,52 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		frames, err = scanMPEG1Pictures(spool, streamSize)
 	case videoCodecH264:
 		frames, err = scanH264AccessUnits(spool, streamSize)
+	case videoCodecVP9:
+		// Probe the remuxed IVF file (not the original MP4/WebM container),
+		// because these packet positions describe the IVF framing we retain.
+		var ivfProbe probeResult
+		ivfCmd := exec.CommandContext(ctx, ffprobe,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_packets", "-show_streams", "-show_format",
+			"-show_entries", "stream=codec_name,width,height,avg_frame_rate,r_frame_rate:format=format_name:packet=pos,size,flags",
+			"-of", "json", spoolPath,
+		)
+		ivfOut, probeErr := ivfCmd.Output()
+		if probeErr != nil {
+			cleanup()
+			return nil, commandError("ffprobe IVF", probeErr)
+		}
+		if err := json.Unmarshal(ivfOut, &ivfProbe); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("parse ffprobe IVF output: %w", err)
+		}
+		if len(ivfProbe.Streams) == 0 || ivfProbe.Streams[0].CodecName != "vp9" {
+			cleanup()
+			return nil, fmt.Errorf("FFmpeg output is not a VP9 IVF stream")
+		}
+		if ivfProbe.Format.FormatName != "ivf" {
+			cleanup()
+			return nil, fmt.Errorf("FFmpeg output format is %q; want ivf", ivfProbe.Format.FormatName)
+		}
+		stream = ivfProbe.Streams[0]
+		frames, err = scanIVFFrames(spool, streamSize, ivfProbe.Packets)
 	}
 	if err != nil {
 		cleanup()
 		return nil, err
+	}
+	if stream.Width <= 0 || stream.Height <= 0 {
+		cleanup()
+		return nil, fmt.Errorf("invalid video dimensions %dx%d", stream.Width, stream.Height)
+	}
+	rateText := stream.AvgFrameRate
+	if rateText == "" || rateText == "0/0" {
+		rateText = stream.RFrameRate
+	}
+	rate, err := parseRational(rateText)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("read video frame rate: %w", err)
 	}
 
 	return &videoInput{
@@ -204,6 +280,103 @@ func readVideo(ctx context.Context, mp4Path, ffmpeg, ffprobe string) (*videoInpu
 		Width: stream.Width, Height: stream.Height, Rate: rate,
 		Frames: frames, Size: streamSize,
 	}, nil
+}
+
+// scanIVFFrames converts FFprobe's IVF packet positions into file-backed USM
+// packet descriptors. The first @SFV packet starts at byte zero so it carries
+// the 32-byte IVF header plus the first IVF frame record. Later packets start at
+// each packet's IVF position and therefore include that frame's 12-byte header.
+// Concatenating all returned ranges reconstructs the original IVF file.
+func scanIVFFrames(r io.ReaderAt, fileSize int64, packets []videoProbePacket) ([]videoFrame, error) {
+	const ivfHeaderSize = 32
+	const ivfFrameHeaderSize = 12
+
+	if fileSize < ivfHeaderSize {
+		return nil, fmt.Errorf("IVF file is too short: %d bytes", fileSize)
+	}
+	var header [ivfHeaderSize]byte
+	if err := readAtFull(r, header[:], 0); err != nil {
+		return nil, fmt.Errorf("read IVF header: %w", err)
+	}
+	if string(header[:4]) != "DKIF" {
+		return nil, fmt.Errorf("invalid IVF signature: %q", header[:4])
+	}
+	headerSize := int64(binary.LittleEndian.Uint16(header[6:8]))
+	if headerSize < ivfHeaderSize || headerSize > fileSize {
+		return nil, fmt.Errorf("invalid IVF header size %d (file size %d)", headerSize, fileSize)
+	}
+	if !strings.HasPrefix(string(header[8:12]), "VP9") {
+		return nil, fmt.Errorf("unsupported IVF fourcc %q (want VP9)", header[8:12])
+	}
+	if len(packets) == 0 {
+		return nil, fmt.Errorf("IVF stream contains no video packets")
+	}
+
+	positions := make([]int64, len(packets))
+	packetSizes := make([]int64, len(packets))
+	for i, packet := range packets {
+		pos, err := strconv.ParseInt(packet.Pos, 10, 64)
+		if err != nil || pos < 0 {
+			return nil, fmt.Errorf("invalid IVF packet %d position %q", i, packet.Pos)
+		}
+		packetSize, err := strconv.ParseInt(packet.Size, 10, 64)
+		if err != nil || packetSize < 0 {
+			return nil, fmt.Errorf("invalid IVF packet %d size %q", i, packet.Size)
+		}
+		if packetSize > int64(^uint32(0)) {
+			return nil, fmt.Errorf("IVF packet %d is too large: %d bytes", i, packetSize)
+		}
+		if i == 0 && pos != headerSize {
+			return nil, fmt.Errorf("first IVF packet starts at %d; header ends at %d", pos, headerSize)
+		}
+		if i > 0 && pos <= positions[i-1] {
+			return nil, fmt.Errorf("IVF packet positions are not strictly increasing at packet %d", i)
+		}
+		if pos > fileSize-int64(ivfFrameHeaderSize) || packetSize > fileSize-pos-int64(ivfFrameHeaderSize) {
+			return nil, fmt.Errorf("IVF packet %d extends beyond end of file", i)
+		}
+
+		var frameHeader [ivfFrameHeaderSize]byte
+		if err := readAtFull(r, frameHeader[:], pos); err != nil {
+			return nil, fmt.Errorf("read IVF frame header %d: %w", i, err)
+		}
+		declaredPacketSize := int64(binary.LittleEndian.Uint32(frameHeader[:4]))
+		if declaredPacketSize != packetSize {
+			return nil, fmt.Errorf("IVF packet %d size mismatch: header=%d ffprobe=%d", i, declaredPacketSize, packetSize)
+		}
+
+		positions[i] = pos
+		packetSizes[i] = packetSize
+	}
+
+	frames := make([]videoFrame, len(packets))
+	for i, packet := range packets {
+		packetEnd := positions[i] + int64(ivfFrameHeaderSize) + packetSizes[i]
+		if i+1 < len(packets) && packetEnd != positions[i+1] {
+			return nil, fmt.Errorf("IVF packet %d ends at %d; next packet starts at %d", i, packetEnd, positions[i+1])
+		}
+		if i+1 == len(packets) && packetEnd != fileSize {
+			return nil, fmt.Errorf("last IVF packet ends at %d; file ends at %d", packetEnd, fileSize)
+		}
+
+		offset := positions[i]
+		if i == 0 {
+			offset = 0 // Include the IVF file header in the first @SFV packet.
+		}
+		end := fileSize
+		if i+1 < len(packets) {
+			end = positions[i+1]
+		}
+		if end <= offset {
+			return nil, fmt.Errorf("empty IVF packet %d: offset=%d end=%d", i, offset, end)
+		}
+		frames[i] = videoFrame{
+			Offset: offset,
+			Size:   end - offset,
+			Key:    strings.Contains(packet.Flags, "K"),
+		}
+	}
+	return frames, nil
 }
 
 // scanH264AccessUnits scans an Annex B H.264 stream whose access units are

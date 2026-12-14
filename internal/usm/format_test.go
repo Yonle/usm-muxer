@@ -3,6 +3,7 @@ package usm
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -211,6 +212,118 @@ func TestScanH264AccessUnitDelimiterAcrossBufferBoundary(t *testing.T) {
 	}
 	if frames[0].Size+frames[1].Size != int64(len(data)) {
 		t.Fatalf("access-unit sizes do not cover stream: %+v", frames)
+	}
+}
+
+func TestScanIVFFrames(t *testing.T) {
+	var data []byte
+	header := make([]byte, 32)
+	copy(header[:4], "DKIF")
+	binary.LittleEndian.PutUint16(header[6:8], 32)
+	copy(header[8:12], "VP90")
+	data = append(data, header...)
+
+	appendFrame := func(timestamp uint64, payload []byte) int64 {
+		pos := int64(len(data))
+		var frameHeader [12]byte
+		binary.LittleEndian.PutUint32(frameHeader[:4], uint32(len(payload)))
+		binary.LittleEndian.PutUint64(frameHeader[4:12], timestamp)
+		data = append(data, frameHeader[:]...)
+		data = append(data, payload...)
+		return pos
+	}
+	firstPos := appendFrame(0, []byte{0x10, 0x20, 0x30})
+	secondPos := appendFrame(1, []byte{0x40, 0x50})
+
+	packets := []videoProbePacket{
+		{Pos: "32", Size: "3", Flags: "K_"},
+		{Pos: "" + fmt.Sprint(secondPos), Size: "2", Flags: "__"},
+	}
+	frames, err := scanIVFFrames(bytes.NewReader(data), int64(len(data)), packets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 {
+		t.Fatalf("got %d frames, want 2", len(frames))
+	}
+	if frames[0].Offset != 0 || frames[0].Size != secondPos {
+		t.Fatalf("first VP9 packet = %+v, want offset 0 size %d (including IVF file header)", frames[0], secondPos)
+	}
+	if frames[1].Offset != secondPos || frames[1].Size != int64(len(data))-secondPos {
+		t.Fatalf("second VP9 packet = %+v, want offset %d size %d", frames[1], secondPos, int64(len(data))-secondPos)
+	}
+	if !frames[0].Key || frames[1].Key {
+		t.Fatalf("VP9 keyframe flags = [%v %v], want [true false]", frames[0].Key, frames[1].Key)
+	}
+
+	var rebuilt []byte
+	for _, frame := range frames {
+		rebuilt = append(rebuilt, data[frame.Offset:frame.Offset+frame.Size]...)
+	}
+	if !bytes.Equal(rebuilt, data) {
+		t.Fatal("VP9 IVF packet ranges did not reconstruct the original IVF file")
+	}
+	if firstPos != 32 {
+		t.Fatalf("fixture first packet position = %d, want 32", firstPos)
+	}
+}
+
+func TestScanIVFSingleFrameIncludesFileHeader(t *testing.T) {
+	data := make([]byte, 32)
+	copy(data[:4], "DKIF")
+	binary.LittleEndian.PutUint16(data[6:8], 32)
+	copy(data[8:12], "VP90")
+	var frameHeader [12]byte
+	binary.LittleEndian.PutUint32(frameHeader[:4], 3)
+	data = append(data, frameHeader[:]...)
+	data = append(data, 0xaa, 0xbb, 0xcc)
+
+	frames, err := scanIVFFrames(bytes.NewReader(data), int64(len(data)), []videoProbePacket{
+		{Pos: "32", Size: "3", Flags: "K_"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 || frames[0].Offset != 0 || frames[0].Size != int64(len(data)) || !frames[0].Key {
+		t.Fatalf("single-frame IVF descriptor = %+v", frames)
+	}
+}
+
+func TestScanIVFRejectsInvalidPacketLayout(t *testing.T) {
+	data := make([]byte, 32)
+	copy(data[:4], "DKIF")
+	binary.LittleEndian.PutUint16(data[6:8], 32)
+	copy(data[8:12], "VP90")
+	var frameHeader [12]byte
+	binary.LittleEndian.PutUint32(frameHeader[:4], 1)
+	data = append(data, frameHeader[:]...)
+	data = append(data, 0xaa)
+	binary.LittleEndian.PutUint32(frameHeader[:4], 1)
+	data = append(data, frameHeader[:]...)
+	data = append(data, 0xbb)
+
+	_, err := scanIVFFrames(bytes.NewReader(data), int64(len(data)), []videoProbePacket{
+		{Pos: "32", Size: "1", Flags: "K_"},
+		{Pos: "46", Size: "1", Flags: "__"}, // Actual next frame begins at 45.
+	})
+	if err == nil {
+		t.Fatal("expected invalid IVF packet layout error")
+	}
+}
+
+func TestVP9HeaderMetadataValues(t *testing.T) {
+	vp9 := &videoInput{Codec: videoCodecVP9}
+	if got := vp9.dcPrecision(); got != 0 {
+		t.Fatalf("VP9 mpeg_dcprec = %d, want 0", got)
+	}
+	if got := vp9.cridFormatVersion(); got != 16777984 {
+		t.Fatalf("VP9 CRID fmtver = %d, want 16777984", got)
+	}
+	if got := (&videoInput{Codec: videoCodecH264}).dcPrecision(); got != 11 {
+		t.Fatalf("H.264 mpeg_dcprec changed to %d, want 11", got)
+	}
+	if got := (&videoInput{Codec: videoCodecMPEG1}).cridFormatVersion(); got != 0 {
+		t.Fatalf("MPEG-1 CRID fmtver = %d, want 0", got)
 	}
 }
 

@@ -2,14 +2,15 @@
 
 An experimental Go implementation of a CRI USM muxer and decryptor.
 
-The muxer combines **MPEG-1 Video or H.264/AVC** with **CRI ADX audio** into a USM file. It supports optional CRI-compatible packet encryption and can decrypt supported encrypted USM files.
+The muxer combines **MPEG-1 Video, H.264/AVC, or VP9** with **CRI ADX audio** into a USM file. It supports optional CRI-compatible packet encryption and can decrypt supported encrypted USM files.
 
 Designed for format research and interoperability testing. Successful demuxing by FFmpeg does not guarantee compatibility with every CRIWARE runtime or game.
 
 ## Features
 
-- Mux MPEG-1 Video or H.264/AVC with ADX audio.
+- Mux MPEG-1 Video, H.264/AVC, or VP9 with ADX audio.
 - Stream-copy video and audio without re-encoding.
+- Preserve VP9 IVF framing inside USM video chunks.
 - Generate USM headers, metadata, and video seek information.
 - Interleave video and audio packets using a 3 kHz timestamp clock.
 - Optional CRI-compatible video and audio packet encryption.
@@ -22,7 +23,9 @@ Designed for format research and interoperability testing. Successful demuxing b
 
 - Go 1.22 or newer.
 - FFmpeg and FFprobe in `PATH`.
-- FFmpeg build with `h264_mp4toannexb` and `h264_metadata` bitstream filters for H.264 input.
+- FFmpeg build with:
+  - `h264_mp4toannexb` and `h264_metadata` bitstream filters for H.264 input.
+  - IVF muxer support for VP9 input.
 
 ## Build
 
@@ -65,26 +68,29 @@ The decryptor preserves the original USM structure and processes supported video
 
 | Component | Support |
 | --- | --- |
-| Video | MPEG-1 Video, H.264/AVC |
+| Video | MPEG-1 Video, H.264/AVC, VP9 |
 | Video container | MP4 |
+| VP9 intermediate format | IVF |
 | Audio | ADX type 3 |
 | ADX block size | 18 bytes |
 | ADX sample depth | 4 bits |
 | Audio channels | Mono and stereo |
 | Video processing | Stream-copy |
 | Audio processing | Compressed frame-copy |
-| Video seek information | MPEG-1 I-pictures, H.264 IDR access units |
+| Video seek information | MPEG-1 I-pictures, H.264 IDR access units, VP9 keyframes |
 | Encryption | CRI-compatible packet transform |
 | Decryption | Supported USM video and ADX audio |
 
 ## Limitations
 
 - Only one video stream and one ADX audio stream are supported.
-- Video must be MPEG-1 Video or H.264/AVC.
+- Video input must use MPEG-1 Video, H.264/AVC, or VP9.
+- Video input must be an MP4 container.
 - Video must be constant-frame-rate (CFR).
 - Original video PTS/DTS timestamps are not preserved. Timestamps are regenerated from frame order and the probed frame rate.
 - Streams with B-pictures or other frame reordering require additional playback validation.
 - H.264 packetization relies on FFmpeg-generated Annex B start codes and AUDs.
+- VP9 packetization relies on FFmpeg's IVF muxer and preserves IVF framing inside USM video chunks.
 - ADX input must be unencrypted version 3, with flags set to zero and the supported 18-byte block format.
 - Alternate ADX versions, encrypted ADX, loop metadata, and HCA muxing are unsupported.
 - HCA decryption is not implemented.
@@ -136,7 +142,7 @@ Run the synthetic integration test:
 
 The integration test requires FFmpeg with MPEG-1 and ADX encoders. It checks MPEG-1 muxing and FFmpeg demuxer interoperability by comparing decoded audio and video.
 
-H.264 currently has scanner unit tests but has not undergone equivalent end-to-end validation.
+H.264 and VP9 support have additional codec-specific handling and should undergo independent playback validation.
 
 A generated MPEG-1 USM has been confirmed to play video in one target game. This does not establish compatibility with other games or guarantee audio playback.
 
